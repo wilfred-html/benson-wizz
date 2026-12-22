@@ -58,6 +58,7 @@ struct ModelKeysSettingsPage: View {
                 providerSection
             }
             effortSection
+            HermesSettingsSection(appState: appState)
 
             SettingsAdvancedToggle(page: .modelAndKeys)
             if navigator.isAdvancedExpanded(.modelAndKeys) {

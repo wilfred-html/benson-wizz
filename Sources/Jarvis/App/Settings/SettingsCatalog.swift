@@ -149,6 +149,9 @@ public enum SettingsIndex {
     public static let serverWebSearch = entry("model.serverWebSearch", "Anthropic: server-side web search", .modelAndKeys, ["search", "web", "anthropic"], advanced: true)
     public static let helperKeys = entry("model.helperKeys", "Helper keys", .modelAndKeys, ["gemini", "jev", "typesafe", "google ai studio", "speed", "accuracy"], advanced: true)
 
+    public static let hermesAddress = entry("model.hermesAddress", "Wiz address", .modelAndKeys, ["hermes", "server", "vps", "tailscale", "remote agent", "connect"])
+    public static let hermesKey = entry("model.hermesKey", "Wiz key", .modelAndKeys, ["hermes", "api_server_key", "keychain", "remote agent"])
+
     // MARK: Permissions
     public static let micPermission = entry("permissions.microphone", "Microphone access", .permissions, ["permission", "mic", "privacy", "allow"])
     public static let accessibilityPermission = entry("permissions.accessibility", "Accessibility access", .permissions, ["permission", "click", "type", "control", "allow"])
@@ -200,7 +203,7 @@ public enum SettingsIndex {
         ignoreSideConversation, wakeWordDuringMedia, pauseWhenLocked, smartSpeechDetection, smartTurn,
         rememberMacAudio,
 
-        provider, apiKey, openRouterModel, effort, customEndpoint, exactEffort, autoBoostEffort,
+        provider, apiKey, openRouterModel, effort, hermesAddress, hermesKey, customEndpoint, exactEffort, autoBoostEffort,
         deepEscalation, speculativeOverlap, trimAccessibilityList, openAIFastMode, openAIWebSocket,
         cropToActiveWindow, screenshotHistory, screenshotEveryTurn, skipNavigationScreenshot,
         dropEarlierCommandScreenshots, highResScreenshots, openAITerra, numberedMarks,

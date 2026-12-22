@@ -29,6 +29,7 @@ public enum KeychainStore {
         case jev = "jev_api_key"
         case geminiDecision = "gemini_decision_api_key"
         case groq = "groq_api_key"
+        case hermes = "hermes_api_key"
     }
 
     @discardableResult

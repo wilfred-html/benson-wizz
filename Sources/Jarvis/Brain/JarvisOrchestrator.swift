@@ -1789,6 +1789,12 @@ public final class JarvisOrchestrator {
             return
         }
 
+        // Mid-task, "ask Wiz to ..." is a request of its own, not a note for the running task.
+        if let wizCommand = HermesVoiceCommand.parse(Self.stripLeadingFillersAndPoliteLead(trimmed)) {
+            HermesRunManager.shared.handle(wizCommand)
+            return
+        }
+
         if userPause != nil, PausePolicy.isResumeCommand(trimmed, wakeWord: AppState.shared.wakeWord) {
             resumeFromUserPause()
             return
@@ -5002,6 +5008,12 @@ public final class JarvisOrchestrator {
         let strippedRaw = Self.stripLeadingFillersAndPoliteLead(raw)
         let cleanedRaw = strippedRaw.trimmingCharacters(in: edgeTrim)
         let low = cleanedRaw.isEmpty ? rawLow : cleanedRaw.lowercased()
+
+        // "Ask Wiz to ..." goes to the user's Hermes server and is followed in the background.
+        if !untrustedOrigin, let wizCommand = HermesVoiceCommand.parse(strippedRaw) {
+            HermesRunManager.shared.handle(wizCommand)
+            return ("", nil)
+        }
 
         if WakeAndSTTManager.looksLikeThirdPersonOrHypothetical(rawLow)
             || WakeAndSTTManager.looksLikeThirdPersonOrHypothetical(low) {
@@ -10109,6 +10121,7 @@ public final class JarvisOrchestrator {
         let trimChars = CharacterSet.whitespacesAndNewlines.union(CharacterSet(charactersIn: ".!?,;:"))
         let cleaned = stripLeadingFillersAndPoliteLead(raw).trimmingCharacters(in: trimChars)
         let low = cleaned.lowercased()
+        if HermesVoiceCommand.isAddressed(cleaned) { return true }
         if WakeAndSTTManager.isDirectSleepCommand(low) { return true }
         if ScreenRecorderEngine.parseCommand(cleaned) != nil { return true }
         if LocalWatcherManager.isCancelWatchersCommand(cleaned) || LocalWatcherManager.parseWatchCommand(cleaned) != nil { return true }

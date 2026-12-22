@@ -940,6 +940,13 @@ public final class JarvisAppDelegate: NSObject, NSApplicationDelegate, NSPopover
             menu.addItem(cancelWatcherItem)
         }
 
+        if let wizSummary = HermesRunManager.shared.summary {
+            menu.addItem(NSMenuItem(title: wizSummary, action: nil, keyEquivalent: ""))
+            let stopWizItem = NSMenuItem(title: "Stop Wiz", action: #selector(menuStopWiz), keyEquivalent: "")
+            stopWizItem.target = self
+            menu.addItem(stopWizItem)
+        }
+
         if AppState.shared.lastReplyText != nil {
             menu.addItem(.separator())
             let showLastItem = NSMenuItem(title: "Show Last Reply", action: #selector(menuShowLastReply), keyEquivalent: "")
@@ -988,6 +995,10 @@ public final class JarvisAppDelegate: NSObject, NSApplicationDelegate, NSPopover
 
     @objc private func menuCancelWatcher() {
         LocalWatcherManager.shared.cancelAll()
+    }
+
+    @objc private func menuStopWiz() {
+        HermesRunManager.shared.stopAll()
     }
 
     @objc private func menuShowLastReply() {

@@ -829,6 +829,11 @@ public final class AppState: ObservableObject {
     @Published public var hasAnthropicKey: Bool = false
     @Published public var hasCustomKey: Bool = false
     @Published public var hasOpenRouterKey: Bool = false
+    /// Address of the user's Hermes Agent API server ("ask Wiz to ..."). Empty until it is set up.
+    @Published public var hermesBaseURL: String = UserDefaults.standard.string(forKey: "jarvis.hermes.baseURL") ?? "" {
+        didSet { UserDefaults.standard.set(hermesBaseURL, forKey: "jarvis.hermes.baseURL") }
+    }
+    @Published public var hasHermesKey: Bool = false
     @Published public var hasJevKey: Bool = false
     @Published public var hasGeminiDecisionKey: Bool = false
     @Published public var hasGroqKey: Bool = false
@@ -1053,6 +1058,7 @@ public final class AppState: ObservableObject {
         hasJevKey = KeychainStore.exists(.jev)
         hasGeminiDecisionKey = KeychainStore.exists(.geminiDecision)
         hasGroqKey = KeychainStore.exists(.groq)
+        hasHermesKey = KeychainStore.exists(.hermes)
     }
 
     public func recordUsage(inputTokens: Int, cachedReadTokens: Int, outputTokens: Int, estimatedUSD: Double) {

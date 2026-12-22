@@ -960,10 +960,19 @@ public final class StatusPillController: NSObject, NSWindowDelegate {
         return Self.compactPanelWidth
     }
 
+    /// Lines a command takes on the confirmation card. Two for short ones, more for a long one, because
+    /// nobody should approve the end of a command they cannot see.
+    nonisolated static func confirmPreviewLines(_ preview: String) -> Int {
+        let wrapped = preview.split(separator: "\n", omittingEmptySubsequences: false)
+            .reduce(0) { $0 + max(1, ($1.count + 39) / 40) }
+        return min(max(wrapped, 2), 10)
+    }
+
     /// The confirmation card or the background tab preview, when one shows next to the bar.
     private func cardInfo(for appState: AppState) -> (width: CGFloat, extent: CGFloat)? {
         if appState.pendingConfirmation != nil {
-            return (Self.confirmCardWidth, Self.confirmCardExtent)
+            let extraLines = Self.confirmPreviewLines(appState.pendingConfirmation?.commandPreview ?? "") - 2
+            return (Self.confirmCardWidth, Self.confirmCardExtent + CGFloat(extraLines) * 14)
         }
         if appState.backgroundPiPThumbnail != nil && !barState.isTyping {
             return (Self.backgroundTabCardWidth, Self.backgroundTabCardExtent)
@@ -2745,7 +2754,7 @@ private struct UnifiedTopBarView: View {
             Text(pending.commandPreview)
                 .font(.system(size: 10.5, weight: .medium, design: .monospaced))
                 .foregroundStyle(Color.white.opacity(0.86))
-                .lineLimit(2)
+                .lineLimit(StatusPillController.confirmPreviewLines(pending.commandPreview))
                 .truncationMode(.tail)
                 .accessibilityLabel("Command to run: \(pending.commandPreview)")
                 .padding(.horizontal, 9)
