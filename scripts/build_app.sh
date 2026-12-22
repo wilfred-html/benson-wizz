@@ -30,7 +30,7 @@ if [[ -z "${RAW_VERSION}" && "${GITHUB_REF_NAME:-}" == v[0-9]* ]]; then
   RAW_VERSION="${GITHUB_REF_NAME#v}"
 fi
 BUNDLE_SHORT_VERSION="${RAW_VERSION#v}"
-BUNDLE_SHORT_VERSION="${BUNDLE_SHORT_VERSION:-0.5.14}"
+BUNDLE_SHORT_VERSION="${BUNDLE_SHORT_VERSION:-0.5.99}"
 # Updates compare CFBundleVersion, so it is the version itself: a build number could rank an older release above a
 # newer one.
 BUNDLE_VERSION="${BUNDLE_SHORT_VERSION%%[-+]*}"
@@ -84,6 +84,12 @@ if [[ -f "${ROOT_DIR}/Resources/Earlybird/earlybird.safetensors" ]]; then
   cp "${ROOT_DIR}/Resources/Earlybird/tokenizer.json" "${CONTENTS_DIR}/Resources/Earlybird/"
 fi
 
+# Bundle the Smart Turn v3.2 end-of-turn model (~16 MB CoreML, BSD-2-Clause), always on
+if [[ -f "${ROOT_DIR}/Resources/SmartTurn/smart_turn.mlmodelc/weights/weight.bin" ]]; then
+  mkdir -p "${CONTENTS_DIR}/Resources/SmartTurn"
+  cp -R "${ROOT_DIR}/Resources/SmartTurn/smart_turn.mlmodelc" "${CONTENTS_DIR}/Resources/SmartTurn/"
+fi
+
 # Bundle the shared voice data (control words, wake and endpoint constants, golden vectors).
 # The app falls back to its built-in copy if these are missing, so this never blocks a build.
 if [[ -d "${ROOT_DIR}/Resources/Shared" ]]; then
@@ -125,6 +131,16 @@ if [[ "${BENSON_SKIP_LLAMA_SERVER:-0}" != "1" ]]; then
     echo "warning: llama-server could not be built; the local click model is unavailable in this build." >&2
   fi
 fi
+
+# Native messaging host for the browser extension (Sources/BensonBrowserHost, built above with the app).
+# Benson registers it with each Chromium browser at launch; the browser starts it for the extension.
+BROWSER_HOST_BIN="${BUILD_SCRATCH}/release/BensonBrowserHost"
+if [[ ! -x "${BROWSER_HOST_BIN}" ]]; then
+  echo "error: the browser extension host was not built (${BROWSER_HOST_BIN})." >&2
+  exit 1
+fi
+cp "${BROWSER_HOST_BIN}" "${HELPERS_DIR}/benson-browser-host"
+chmod 755 "${HELPERS_DIR}/benson-browser-host"
 
 # Sparkle installs updates (Sources/Jarvis/App/AppUpdater.swift). Its XPC services are only for sandboxed apps.
 SPARKLE_SOURCE="${BUILD_SCRATCH}/release/Sparkle.framework"
@@ -211,6 +227,16 @@ cat > "${CONTENTS_DIR}/Info.plist" << EOF
   <string>Benson captures screen frames only when needed to see visual UIs and perform on-device OCR.</string>
   <key>NSAudioCaptureUsageDescription</key>
   <string>Benson optionally listens to laptop speaker output only to cancel media echo from your microphone.</string>
+  <key>NSCalendarsFullAccessUsageDescription</key>
+  <string>Benson reads upcoming calendar events only when you ask about your schedule.</string>
+  <key>NSCalendarsUsageDescription</key>
+  <string>Benson reads upcoming calendar events only when you ask about your schedule.</string>
+  <key>NSRemindersFullAccessUsageDescription</key>
+  <string>Benson creates reminders only when you explicitly ask it to add a reminder.</string>
+  <key>NSRemindersUsageDescription</key>
+  <string>Benson creates reminders only when you explicitly ask it to add a reminder.</string>
+  <key>NSContactsUsageDescription</key>
+  <string>Benson looks up contact emails or phone numbers only when you ask to contact someone.</string>
 ${UPDATE_PLIST}
 </dict>
 </plist>
@@ -315,10 +341,11 @@ fi
 SIGN_ARGS+=(--entitlements "${ENTITLEMENTS_PATH}")
 
 # Sign nested helper binaries FIRST (required for Hardened Runtime & Gatekeeper verification), with the
-# same identity as the app. llama-server needs no entitlements.
+# same identity as the app. llama-server and the browser host need no entitlements.
 for helper in "${HELPERS_DIR}"/darian-*(N) "${HELPERS_DIR}"/llama-server(N); do
   codesign "${HELPER_SIGN_ARGS[@]}" "${helper}"
 done
+codesign "${HELPER_SIGN_ARGS[@]}" --identifier com.kenveroworks.benson.browser-host "${HELPERS_DIR}/benson-browser-host"
 
 # Sparkle's own programs, from the inside out. They need no entitlements.
 codesign "${HELPER_SIGN_ARGS[@]}" "${SPARKLE_DIR}/Versions/B/Autoupdate"

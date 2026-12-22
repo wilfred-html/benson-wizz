@@ -1,16 +1,20 @@
 import AppKit
 import SwiftUI
 
-/// Spending, the activity log and diagnostics.
+/// Spending, the daily limit, the activity log and diagnostics. The 30-day total rolls over by itself, and
+/// memory use is in Copy diagnostics.
 struct ActivitySettingsPage: View {
     @ObservedObject var appState: AppState
-    @ObservedObject private var metrics = PopoverMetricsState.shared
     @State private var diagnosticsCopiedNote = false
 
-    private var hasMonthlyUsageStats: Bool {
-        appState.monthlyUsageStats.totalInputTokens > 0
-            || appState.monthlyUsageStats.totalCachedReadTokens > 0
-            || appState.monthlyUsageStats.totalEstimatedUSD > 0
+    /// The offered limits, plus a saved value that is not one of them.
+    private var dailyLimitChoices: [Double] {
+        var choices = SpendingGuard.dailyLimitChoicesUSD
+        if !choices.contains(appState.dailySpendLimitUSD) {
+            choices.append(appState.dailySpendLimitUSD)
+            choices.sort()
+        }
+        return choices
     }
 
     var body: some View {
@@ -35,15 +39,24 @@ struct ActivitySettingsPage: View {
                     .font(.body.monospacedDigit())
                     .foregroundStyle(.secondary)
             }
-            if hasMonthlyUsageStats {
-                SettingsRow(title: "Reset 30-day total", detail: "Starts the 30-day count again from zero.", entry: SettingsIndex.resetSpending) {
-                    Button("Reset") { appState.resetMonthlyUsage() }
+            SettingsRow(
+                title: "Daily spending limit",
+                detail: "Benson stops for the day once paid models reach this. Today so far: \(SpendingGuard.formatUSD(appState.todaySpendUSD)).",
+                entry: SettingsIndex.dailySpendingLimit
+            ) {
+                Picker("Daily spending limit", selection: $appState.dailySpendLimitUSD) {
+                    ForEach(dailyLimitChoices, id: \.self) { value in
+                        Text(SpendingGuard.formatUSD(value)).tag(value)
+                    }
                 }
+                .labelsHidden()
+                .fixedSize()
+                .accessibilityLabel("Daily spending limit")
             }
         } header: {
             Text("Spending")
         } footer: {
-            Text("Estimated from token counts. Only daily totals are kept, never prompts or transcripts.")
+            Text("Estimated from token counts; models on this Mac are free. A single command that passes \(SpendingGuard.formatUSD(SpendingGuard.firstCommandCheckpointUSD)) asks before it goes on. Only daily totals are kept, never prompts or transcripts.")
                 .foregroundStyle(.secondary)
         }
     }
@@ -106,7 +119,7 @@ struct ActivitySettingsPage: View {
             SettingsRow(
                 title: "Copy diagnostics",
                 detail: appState.lastTurnTimingSummary.isEmpty
-                    ? "Stage timings, model versions, settings and the recent log. No keys; what was said becomes word counts."
+                    ? "Stage timings, memory use, model versions, settings and the recent log. No keys; what was said becomes word counts."
                     : "Last command: \(appState.lastTurnTimingSummary)",
                 entry: SettingsIndex.diagnostics
             ) {
@@ -119,19 +132,6 @@ struct ActivitySettingsPage: View {
                     }
                 }
                 .help("Copies a report you can paste into a GitHub issue")
-            }
-            SettingsRow(
-                title: "Memory use",
-                detail: "\(appState.isSessionAwake ? "Active session" : "Standby"). Browser: \(SystemToolsEngine.defaultBrowserName()). Messages this session: \(appState.sessionTurnCount).",
-                entry: SettingsIndex.memoryUse
-            ) {
-                Text("\(metrics.memoryMB) MB")
-                    .font(.body.monospacedDigit())
-                    .foregroundStyle(.secondary)
-                Button("Refresh") {
-                    SettingsActions.refreshPermissions(appState)
-                }
-                .help("Refresh macOS permissions and memory use")
             }
         }
     }

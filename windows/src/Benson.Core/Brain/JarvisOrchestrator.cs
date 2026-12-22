@@ -98,6 +98,8 @@ public sealed class JarvisOrchestrator : IDisposable
     private readonly HashSet<string> _searchResultUrls = new(StringComparer.OrdinalIgnoreCase);
     private readonly List<string> _steeringQueue = [];
     private string _pendingTypedText = string.Empty;
+    /// <summary>What the user said for the running task. Empty for a scheduled or watcher command that a page may have led to.</summary>
+    private string _spokenCommand = string.Empty;
     private string? _sessionBaseAnthropicEffort;
     private DateTimeOffset _lastAssistantInvitedReplyAt = DateTimeOffset.MinValue;
     private bool _backgroundModeExplainedInSession;
@@ -401,10 +403,8 @@ public sealed class JarvisOrchestrator : IDisposable
 
     public void PrewarmActiveProvider()
     {
-        if (_state.SttMode == STTProviderMode.Parakeet || (_state.SttMode == STTProviderMode.Earlybird && _parakeet.IsModelDownloaded))
+        if (_state.NeedsParakeet && _parakeet.IsModelDownloaded)
             _ = _parakeet.WarmLoadIfInstalledAsync();
-        else
-            CloudSttClient.Shared.Prewarm(_state.SttMode);
 
         if (_state.HasGeminiDecisionKey) GeminiDecisionClient.Shared.PrewarmConnection();
         if (_state.HasJevKey) JevClient.Shared.PrewarmConnection();
@@ -446,7 +446,7 @@ public sealed class JarvisOrchestrator : IDisposable
                         privacyShieldEnabled: privacyEnabled);
                     if (risk is not null) return null;
                     lock (_lock) _sessionWebTainted = true;
-                    var r = await _tools.OpenUrlAsync(normUri.AbsoluteUri, !_state.BackgroundModeEnabled, _state.EnableShellAndScripts, _state.EnableBrowserCdp ? _state.CdpPort : null).ConfigureAwait(false);
+                    var r = await _tools.OpenUrlAsync(normUri.AbsoluteUri, !_state.BackgroundModeEnabled, allowTabReuse: true, _state.EnableBrowserCdp ? _state.CdpPort : null).ConfigureAwait(false);
                     return r.Ok ? normUri.AbsoluteUri : null;
                 }
                 else
@@ -478,6 +478,8 @@ public sealed class JarvisOrchestrator : IDisposable
         if (HasRunningTask || string.IsNullOrWhiteSpace(partial) || IsCurrentlyOrRecentlyScrolling()) return;
         _ = Task.Run(() =>
         {
+            // A sensitive site in the front browser tab is hidden before anything looks at the screen.
+            try { SensitiveSiteGuard.Shared.Refresh(); } catch { }
             try { _ax.CaptureFrontmostSnapshot(28, 9, _state.ExcludedAppNameSet()); } catch { }
         });
     }
@@ -499,6 +501,8 @@ public sealed class JarvisOrchestrator : IDisposable
 
         var route = ResolveProviderRoute();
         if (route is null) return;
+        // No speculative model call once today's spending limit is reached; the command itself says why.
+        if (SpendingGuard.IsOverDailyLimit(_state.TodaySpendUsd, _state.DailySpendLimitUsd)) return;
         var norm = NormalizeCmd(trimmed);
 
         var cts = new CancellationTokenSource();
@@ -533,7 +537,7 @@ public sealed class JarvisOrchestrator : IDisposable
             bool handedToLlmTask = false;
             try
             {
-                if (token.IsCancellationRequested)
+                if (token.IsCancellationRequested || SensitiveSiteGuard.Shared.RefusalForFrontmostApp() is not null)
                 {
                     ReleasePendingDraft(cts, bridge);
                     return;
@@ -546,7 +550,7 @@ public sealed class JarvisOrchestrator : IDisposable
                                    OrchestratorHelpers.VisualFirstApps.Contains(front.ProcessName);
                 bool useVision = ScreenshotPolicy.TurnWantsScreenshot(
                     pureNonVisual: false,
-                    everyTurn: _state.ScreenshotEveryTurn,
+                    everyTurn: true,
                     appIsVisual: isVisualApp,
                     forced: OrchestratorHelpers.ShouldStartWithVision(trimmed) ||
                             OrchestratorHelpers.LooksLikeCursorThisCommand(trimmed));
@@ -555,14 +559,14 @@ public sealed class JarvisOrchestrator : IDisposable
                 if (useVision)
                 {
                     var visionModel = route.ModelIdFor(ModelTier.Vision);
-                    bool useHighRes = _state.HighResScreenshots && ScreenshotPolicy.SupportsHighResTier(visionModel);
-                    int draftJpegQ = useHighRes ? ScreenshotPolicy.HighResJpegQuality : ScreenshotPolicy.StandardJpegQuality;
+                    int draftJpegQ = ScreenshotPolicy.StandardJpegQuality;
                     int draftMaxW = OrchestratorHelpers.RecommendedScreenshotMaxWidth(
                         trimmed, front.AppName, isRetryOrRecovery: false, hasRetinaCrop: false,
-                        isWindowCrop: _state.PreferActiveWindowCrop,
-                        highResEnabled: useHighRes, modelId: visionModel, displayLogicalSize: new SizeD(1920, 1080));
+                        isWindowCrop: false,
+                        highResEnabled: false, modelId: visionModel, displayLogicalSize: new SizeD(1920, 1080));
+                    // Screenshots always show the whole display, which gives the model context.
                     frame = await _vision.CaptureActiveContextAsync(
-                        _state.PreferActiveWindowCrop, front.Pid, cursor, _state.EnablePrivacyShield, excluded,
+                        false, front.Pid, cursor, _state.EnablePrivacyShield, excluded,
                         desktop.SecureFieldRects, draftMaxW, draftJpegQ, ct: token).ConfigureAwait(false);
                     b64 = Convert.ToBase64String(frame.JpegData);
                 }
@@ -573,7 +577,7 @@ public sealed class JarvisOrchestrator : IDisposable
                 }
                 var turnText = OrchestratorHelpers.ComposeTurnText(
                     trimmed, null, 1, _tools.DefaultBrowserName(), desktop, new SizeD(1920, 1080),
-                    null, frame, cursor, [], [], 0, null, _state.EnableShellAndScripts,
+                    null, frame, cursor, [], [], 0, null, _state.AllowShellCommands,
                     _state.BackgroundModeEnabled, _state.EnablePrivacyShield, null, _memory.LoadPromptSnippet(),
                     coordinateSpace: route.CoordSpace);
                 List<ConversationMessage> msgs;
@@ -709,7 +713,6 @@ public sealed class JarvisOrchestrator : IDisposable
         _state.LastHeardCommand = command;
         _state.DismissErrorPill();
         _overlay.CloseSettingsPopover();
-        _state.StopOfflineDemo();
         _overlay.RecordCommandHistory(command);
         _state.HideUndoChip();
         _state.IsSessionAwake = true;
@@ -750,6 +753,7 @@ public sealed class JarvisOrchestrator : IDisposable
                 _sessionWebTainted = true;
             else
                 foreach (var h in BrowserUrlHelpers.ExtractHosts(command)) _allowedWebHosts.Add(h);
+            _spokenCommand = preserveTaintSkipHostSeed ? string.Empty : command;
             _activeCts = cts;
             _activeTaskId = taskId;
             _hasRunningTask = true;
@@ -943,12 +947,11 @@ public sealed class JarvisOrchestrator : IDisposable
     {
         _markEmergencyStop();
         _ = CancelLiveScrollAndCheckRecent();
-        _state.StopOfflineDemo();
         CancelActiveWork();
         _tts.Stop();
         if (_state.IsReplyStreaming) _state.HideReply();
         _state.DismissErrorPill();
-        _safety.ResolveConfirmation(false, false, p => _state.PendingConfirmation = p, _tts.Stop);
+        _safety.ResolveConfirmation(false, p => _state.PendingConfirmation = p, _tts.Stop);
         _guide.Stop(completed: false);
         _input.ReleaseAllModifiers();
         _state.HideAgentCursor();
@@ -984,10 +987,8 @@ public sealed class JarvisOrchestrator : IDisposable
             _sessionWebTainted = false;
             _backgroundCdpTabId = null;
         }
-        _safety.ClearSessionAllowlist();
         _journal.Clear();
         _state.DismissErrorPill();
-        _state.StopOfflineDemo();
         _state.ClearDrawings();
         _state.HideReply();
         _state.HideUndoChip();
@@ -1015,7 +1016,6 @@ public sealed class JarvisOrchestrator : IDisposable
             _backgroundCdpTabId = null;
         }
         if (!hadHistory) return;
-        _safety.ClearSessionAllowlist();
         _journal.Clear();
         _state.SessionTurnCount = 0;
         _state.UsageStats = new TokenUsageStats();
@@ -1024,7 +1024,7 @@ public sealed class JarvisOrchestrator : IDisposable
 
     public async Task UndoLastTaskAsync()
     {
-        var msg = await _journal.RewindLastTaskAsync(_state, _tools, _input, _ax, _state.EnableShellAndScripts, _state.EnableBrowserCdp ? _state.CdpPort : null).ConfigureAwait(false);
+        var msg = await _journal.RewindLastTaskAsync(_state, _tools, _input, _ax, allowScriptReuse: true, _state.EnableBrowserCdp ? _state.CdpPort : null).ConfigureAwait(false);
         _state.ShowReply(msg, 3.0);
         _state.AppendLog(msg);
     }
@@ -1348,6 +1348,12 @@ public sealed class JarvisOrchestrator : IDisposable
             return;
         }
 
+        if (StopForSensitiveSite(run))
+        {
+            matchingDraft?.Bridge.Cancel();
+            return;
+        }
+
         var front = _ax.GetFrontmostApp();
         _journal.BeginTask(command, front.ProcessName, front.AppName, front.MainWindowHandle);
         _state.Phase = JarvisPhase.Thinking;
@@ -1391,6 +1397,9 @@ public sealed class JarvisOrchestrator : IDisposable
         int? turnLimitOverride = TurnLimitOverride;
         int turnLimit = TurnBudgetPolicy.InitialLimit(turnLimitOverride);
         int turnsCompleted = 0;
+        // Spending limits: this command's paid-model cost is measured from here (local models report $0).
+        double spendAtCommandStart = _state.UsageStats.TotalEstimatedUsd;
+        double nextSpendCheckpointUsd = SpendingGuard.FirstCommandCheckpointUsd;
 
         void MarkMemoReplyShown(ConversationMessage target, string shownSay, string actionsPart)
         {
@@ -1425,6 +1434,44 @@ public sealed class JarvisOrchestrator : IDisposable
             if (!await WaitWhilePausedAsync(ct).ConfigureAwait(false))
                 return;
 
+            // Before each model call: ask once this command passes its cost checkpoint, stop at the daily limit.
+            var spend = SpendingGuard.Evaluate(
+                _state.UsageStats.TotalEstimatedUsd - spendAtCommandStart,
+                nextSpendCheckpointUsd,
+                _state.TodaySpendUsd,
+                _state.DailySpendLimitUsd);
+            if (spend.Kind == SpendingGuard.DecisionKind.StopForDailyLimit)
+            {
+                if (turn == 1) matchingDraft?.Bridge.Cancel();
+                run.Outcome = TaskRunOutcome.Stopped;
+                run.Detail = "daily spending limit";
+                EndTaskForSpending(SpendingGuard.DailyLimitReply(spend.LimitUsd), taskId);
+                return;
+            }
+            if (spend.Kind == SpendingGuard.DecisionKind.AskToContinue)
+            {
+                var preview = _state.EnablePrivacyShield ? PrivacyRedactor.RedactText(command) : command;
+                var risk = new SafetyRisk(
+                    SpendingGuard.CheckpointReason,
+                    SpendingGuard.CheckpointQuestion(spend.SpentUsd),
+                    preview.Length > 120 ? preview[..120] : preview,
+                    IgnoresGlobalToggle: true);
+                _state.AppendLog($"Spending check: {risk.Summary}");
+                if (_state.IsReplyStreaming) _state.HideReply();
+                bool keepGoing = await RequestConfirmationCoreAsync(risk, SpendingGuard.CheckpointSpokenPrompt(spend.SpentUsd)).ConfigureAwait(false);
+                ct.ThrowIfCancellationRequested();
+                if (!keepGoing)
+                {
+                    run.Outcome = TaskRunOutcome.Declined;
+                    run.Detail = risk.Summary;
+                    EndTaskForSpending(SpendingGuard.StoppedAtCheckpointReply(spend.SpentUsd), taskId);
+                    return;
+                }
+                nextSpendCheckpointUsd = SpendingGuard.NextCheckpoint(nextSpendCheckpointUsd, spend.SpentUsd);
+                _state.Phase = JarvisPhase.Thinking;
+                _overlay.SyncStatusPillNow();
+            }
+
             turnsCompleted = turn;
             lock (_lock) run.Turns = turn;
             List<string> liveSteering;
@@ -1443,6 +1490,8 @@ public sealed class JarvisOrchestrator : IDisposable
             {
                 forceScreenshot = true;
                 activeUserCommand = activeUserCommand + " " + string.Join(" ", liveSteering);
+                // The newest words decide: "actually, don't submit it" takes back an earlier "submit it".
+                lock (_lock) _spokenCommand = string.Join(" ", liveSteering);
             }
 
             string? extraTrustedNoteForTurn = extraTrustedNoteForNextTurn;
@@ -1541,6 +1590,9 @@ public sealed class JarvisOrchestrator : IDisposable
 
             if (llmResult is null)
             {
+                // The front browser tab may have moved to a hidden site since the last turn (the model can open one).
+                if (turn >= 2 && StopForSensitiveSite(run))
+                    return;
                 front = _ax.GetFrontmostApp();
                 var excluded = _state.ExcludedAppNameSet();
                 var cursor = _input.CurrentMouseLocation();
@@ -1559,7 +1611,7 @@ public sealed class JarvisOrchestrator : IDisposable
                 bool commandWantsVision = turn == 1 && (OrchestratorHelpers.ShouldStartWithVision(command) || OrchestratorHelpers.LooksLikeCursorThisCommand(command));
                 bool useVision = ScreenshotPolicy.TurnWantsScreenshot(
                     pureNonVisual: false,
-                    everyTurn: _state.ScreenshotEveryTurn,
+                    everyTurn: true,
                     appIsVisual: isVisualApp,
                     forced: forceScreenshot || turn >= 2 || requestedZoomRect is not null || requestedFilmstripSecs is not null || commandWantsVision);
 
@@ -1571,15 +1623,14 @@ public sealed class JarvisOrchestrator : IDisposable
 
                 bool hasRetinaCrop = requestedZoomRect is not null;
                 string visionModelForSizing = route.ModelIdFor(ModelTier.Vision);
-                bool useHighRes = _state.HighResScreenshots && !hasRetinaCrop && ScreenshotPolicy.SupportsHighResTier(visionModelForSizing);
-                int jpegQuality = useHighRes ? ScreenshotPolicy.HighResJpegQuality : ScreenshotPolicy.StandardJpegQuality;
+                int jpegQuality = ScreenshotPolicy.StandardJpegQuality;
                 int shotMaxWidth = OrchestratorHelpers.RecommendedScreenshotMaxWidth(
                     activeUserCommand,
                     front.AppName,
                     isRetryOrRecovery: unchangedStreak > 0 || lastClickRoiUnchanged || repetitionRecovery,
                     hasRetinaCrop: hasRetinaCrop,
-                    isWindowCrop: _state.PreferActiveWindowCrop && !hasRetinaCrop,
-                    highResEnabled: useHighRes,
+                    isWindowCrop: false,
+                    highResEnabled: false,
                     modelId: visionModelForSizing,
                     displayLogicalSize: new SizeD(1920, 1080));
 
@@ -1636,14 +1687,13 @@ public sealed class JarvisOrchestrator : IDisposable
                     }
                     int fallbackMaxW = OrchestratorHelpers.RecommendedScreenshotMaxWidth(
                         activeUserCommand, front.AppName, unchangedStreak > 0 || lastClickRoiUnchanged || repetitionRecovery,
-                        false, _state.PreferActiveWindowCrop,
-                        highResEnabled: useHighRes, modelId: visionModelForSizing, displayLogicalSize: new SizeD(1920, 1080));
+                        false, false,
+                        highResEnabled: false, modelId: visionModelForSizing, displayLogicalSize: new SizeD(1920, 1080));
                     activeFrame = await CaptureFrameSafeAsync(front.Pid, cursor, excluded, desktop.SecureFieldRects, null, retryMarker, fallbackMaxW, ct, jpegQuality).ConfigureAwait(false);
                 }
 
-                var somBadges = TargetResolver.BuildSoMBadges(
-                    desktop,
-                    enabled: _state.NumberedMarksForCustomModels && route.PrimaryClient is CustomOpenAIClient);
+                // Numbered marks are never drawn on screenshots.
+                var somBadges = TargetResolver.BuildSoMBadges(desktop, enabled: false);
                 if (activeFrame is not null && ((desktop.SecureFieldRects.Count > 0 && _state.EnablePrivacyShield) || somBadges.Count > 0))
                 {
                     var masks = _state.EnablePrivacyShield ? desktop.SecureFieldRects : [];
@@ -1724,7 +1774,7 @@ public sealed class JarvisOrchestrator : IDisposable
                     liveSteering,
                     unchangedStreak,
                     repHint,
-                    _state.EnableShellAndScripts,
+                    _state.AllowShellCommands,
                     _state.BackgroundModeEnabled,
                     _state.EnablePrivacyShield,
                     extraCtx,
@@ -1744,9 +1794,10 @@ public sealed class JarvisOrchestrator : IDisposable
                 if (stuckNow)
                     boostTurnsRemaining = Math.Max(boostTurnsRemaining, 2);
                 bool activeRecovery = stuckNow || boostTurnsRemaining > 0;
+                // A step that stalls thinks harder for a turn (always on).
                 turnEffort = TurnReasoningPolicy.ResolveTurnEffort(
-                    _state.ReasoningEffort, activeRecovery, escalateDeep, _state.AutoEffortBump, recoveryBumpCount, unchangedStreak);
-                if (_state.AutoEffortBump && turnEffort != _state.ReasoningEffort &&
+                    _state.ReasoningEffort, activeRecovery, escalateDeep, autoEffortBump: true, recoveryBumpCount, unchangedStreak);
+                if (turnEffort != _state.ReasoningEffort &&
                     ((repetitionRecovery && !observeStall) || unchangedStreak == 3 || (stuckNow && !wasStuckTurn)))
                 {
                     _state.AppendLog($"Auto-boost effort: {turnEffort} (stuck recovery)");
@@ -2143,7 +2194,7 @@ public sealed class JarvisOrchestrator : IDisposable
                 {
                     var nextTier = _state.UseDeepEscalation ? ModelTier.Deep : (activeFrame is not null ? ModelTier.Vision : ModelTier.Fast);
                     var nextModel = route.ModelIdFor(nextTier);
-                    var nextEffort = TurnReasoningPolicy.ResolveTurnEffort(_state.ReasoningEffort, false, escalateDeep: true, _state.AutoEffortBump);
+                    var nextEffort = TurnReasoningPolicy.ResolveTurnEffort(_state.ReasoningEffort, false, escalateDeep: true, autoEffortBump: true);
                     var nextEffortToken = route.PrimaryClient is AnthropicClient
                         ? nextEffort.AnthropicValue(nextModel, nextTier)
                         : nextEffort.ToString();
@@ -2195,7 +2246,7 @@ public sealed class JarvisOrchestrator : IDisposable
                 if (plan.Done || IdleTurnPolicy.IdlePlanEndsTaskNow(plan, anyActionsExecutedInTask))
                 {
                     pendingCompletionCheck = CompletionCheck.SelectMode(
-                        plan.Done, plan.Expect, taskChangedSomething, CompletionCheck.ParseSetting(_state.CompletionCheckMode));
+                        plan.Done, plan.Expect, taskChangedSomething, CompletionCheckSetting.Local);
                     finishedWithOutcome = true;
                     break;
                 }
@@ -2318,7 +2369,7 @@ public sealed class JarvisOrchestrator : IDisposable
                                 CancelActiveCtsIfMatches(taskId);
                                 return;
                             }
-                            confirmedRiskKey = SafetyGate.SessionAllowKey(risk);
+                            confirmedRiskKey = SafetyGate.RiskKey(risk);
                             _state.Phase = JarvisPhase.Acting;
                             _vision.SetActingHighFps(true);
                             _overlay.SyncStatusPillNow();
@@ -2533,7 +2584,7 @@ public sealed class JarvisOrchestrator : IDisposable
                         _state.HideReply();
                 }
                 pendingCompletionCheck = CompletionCheck.SelectMode(
-                    plan.Done, plan.Expect, taskChangedSomething, CompletionCheck.ParseSetting(_state.CompletionCheckMode));
+                    plan.Done, plan.Expect, taskChangedSomething, CompletionCheckSetting.Local);
                 finishedWithOutcome = true;
                 break;
             }
@@ -2942,7 +2993,7 @@ public sealed class JarvisOrchestrator : IDisposable
                             return new(false, $"Blocked: {postRisk.Reason}", AbortedPipeline: true);
                         }
                         if (SafetyGate.ShouldAsk(postRisk, _state.RequireVoiceConfirmation) &&
-                            confirmedRiskKey != SafetyGate.SessionAllowKey(postRisk))
+                            confirmedRiskKey != SafetyGate.RiskKey(postRisk))
                         {
                             var rect = match.Node.Frame.IsEmpty ? new RectD(pt.X - 24, pt.Y - 16, 48, 32) : match.Node.Frame;
                             bool approved = await RequestConfirmationAsync(postRisk.WithTargetRect(rect)).ConfigureAwait(false);
@@ -3053,7 +3104,7 @@ public sealed class JarvisOrchestrator : IDisposable
                         return new(false, $"Blocked: {ocrRisk.Reason}", AbortedPipeline: true);
                     }
                     if (SafetyGate.ShouldAsk(ocrRisk, _state.RequireVoiceConfirmation) &&
-                        confirmedRiskKey != SafetyGate.SessionAllowKey(ocrRisk))
+                        confirmedRiskKey != SafetyGate.RiskKey(ocrRisk))
                     {
                         var rect = ocrHt?.Frame is { Width: > 0, Height: > 0 } hf
                             ? hf
@@ -3181,7 +3232,7 @@ public sealed class JarvisOrchestrator : IDisposable
                         return new(false, $"Blocked: {postRisk.Reason}", AbortedPipeline: true);
                     }
                     if (SafetyGate.ShouldAsk(postRisk, _state.RequireVoiceConfirmation) &&
-                        confirmedRiskKey != SafetyGate.SessionAllowKey(postRisk))
+                        confirmedRiskKey != SafetyGate.RiskKey(postRisk))
                     {
                         var targetRect = ht?.Frame is { Width: > 0, Height: > 0 } hf
                             ? hf
@@ -3223,7 +3274,7 @@ public sealed class JarvisOrchestrator : IDisposable
                 if (!rt && desktop is { Nodes.Count: > 0 })
                 {
                     landedOnControl = desktop.Nodes.Any(n => n.W > 0 && n.H > 0 && TargetResolver.IsInteractive(n.Role) && n.Frame.Contains(pt));
-                    if (_state.SnapNearMissClicks && landedOnControl == false &&
+                    if (landedOnControl == false &&
                         TargetResolver.SnapTarget(pt, desktop.Nodes) is { } snap)
                     {
                         var snapHit = _ax.HitTestElement(snap.Point);
@@ -3388,7 +3439,7 @@ public sealed class JarvisOrchestrator : IDisposable
                 }
                 if (appRisk is not null &&
                     SafetyGate.ShouldAsk(appRisk, _state.RequireVoiceConfirmation) &&
-                    confirmedRiskKey != SafetyGate.SessionAllowKey(appRisk))
+                    confirmedRiskKey != SafetyGate.RiskKey(appRisk))
                 {
                     bool approved = await RequestConfirmationAsync(appRisk).ConfigureAwait(false);
                     if (!approved)
@@ -3430,7 +3481,7 @@ public sealed class JarvisOrchestrator : IDisposable
                 if (ContainsSecretRawOrUnescaped(url) || ContainsSecretRawOrUnescaped(normUri.AbsoluteUri))
                     return new(false, "Blocked: URL contains a detected secret");
                 lock (_lock) _sessionWebTainted = true;
-                var r = await _tools.OpenUrlAsync(normUri.AbsoluteUri, !bg, _state.EnableShellAndScripts, cdpPort, ct).ConfigureAwait(false);
+                var r = await _tools.OpenUrlAsync(normUri.AbsoluteUri, !bg, allowTabReuse: true, cdpPort, ct).ConfigureAwait(false);
                 if (r.Ok)
                 {
                     ClearPendingTypedText();
@@ -3447,13 +3498,13 @@ public sealed class JarvisOrchestrator : IDisposable
             }
             case "applescript":
             {
-                if (!_state.EnableShellAndScripts) return new(false, "Shell & Scripts disabled in Settings");
+                if (!_state.AllowShellCommands) return new(false, "Terminal and script commands are off in Settings");
                 var r = await _tools.RunScriptAsync(step.Script ?? string.Empty, 8, ct).ConfigureAwait(false);
                 return new(r.Ok, RedactIfEnabled(r.Output));
             }
             case "shell":
             {
-                if (!_state.EnableShellAndScripts) return new(false, "Shell & Scripts disabled in Settings");
+                if (!_state.AllowShellCommands) return new(false, "Terminal and script commands are off in Settings");
                 var r = await _tools.RunShellAsync(step.Command ?? string.Empty, 15, true, ct).ConfigureAwait(false);
                 return new(r.Ok, RedactIfEnabled(r.Output));
             }
@@ -3750,9 +3801,9 @@ public sealed class JarvisOrchestrator : IDisposable
 
         if (VoiceCommandParsers.ParseEffortVoiceCommand(low) is { } eff)
         {
-            var next = eff.Kind == EffortCommandKind.Absolute ? eff.Level!.Value : _state.ReasoningEffort.Stepped(eff.Delta);
+            var next = (eff.Kind == EffortCommandKind.Absolute ? eff.Level!.Value : _state.ReasoningEffort.Stepped(eff.Delta)).Folded();
             _state.ReasoningEffort = next;
-            _state.ShowReply($"Reasoning effort: {next.DisplayName()}", 2.5);
+            _state.ShowReply($"Effort: {next.DisplayName()}", 2.5);
             return true;
         }
         if (VoiceCommandParsers.ParseScreenRecordingCommand(raw) is { } rec)
@@ -4019,7 +4070,8 @@ public sealed class JarvisOrchestrator : IDisposable
                             allowedWebHosts: allowed,
                             frontmostPid: clickFront.Pid,
                             targetPid: ht?.Pid ?? 0,
-                            privacyShieldEnabled: _state.EnablePrivacyShield) is not null)
+                            privacyShieldEnabled: _state.EnablePrivacyShield,
+                            outbound: SnapshotOutboundContext(null)) is not null)
                         {
                             safe = false;
                             break;
@@ -4072,7 +4124,7 @@ public sealed class JarvisOrchestrator : IDisposable
                             break;
                         }
                         lock (_lock) _sessionWebTainted = true;
-                        var r = await _tools.OpenUrlAsync(normUri.AbsoluteUri, !_state.BackgroundModeEnabled, _state.EnableShellAndScripts, _state.EnableBrowserCdp ? _state.CdpPort : null, ct).ConfigureAwait(false);
+                        var r = await _tools.OpenUrlAsync(normUri.AbsoluteUri, !_state.BackgroundModeEnabled, allowTabReuse: true, _state.EnableBrowserCdp ? _state.CdpPort : null, ct).ConfigureAwait(false);
                         if (r.Ok) { RecordTier0(raw, $"opened {normUri.AbsoluteUri}"); return true; }
                     }
                     else
@@ -4136,7 +4188,7 @@ public sealed class JarvisOrchestrator : IDisposable
                             if (risk.HardBlocked) { _state.ShowReply($"Blocked: {risk.Reason}", 4.0); return true; }
                             break;
                         }
-                        var r = await _tools.CloseBrowserTabAsync(normUri.AbsoluteUri, _state.EnableShellAndScripts, _state.EnableBrowserCdp ? _state.CdpPort : null, ct).ConfigureAwait(false);
+                        var r = await _tools.CloseBrowserTabAsync(normUri.AbsoluteUri, allowScriptReuse: true, _state.EnableBrowserCdp ? _state.CdpPort : null, ct).ConfigureAwait(false);
                         if (r.Ok) { RecordTier0(raw, $"closed {normUri.AbsoluteUri}"); return true; }
                     }
                     else
@@ -4329,7 +4381,7 @@ public sealed class JarvisOrchestrator : IDisposable
         try
         {
             return await _vision.CaptureActiveContextAsync(
-                _state.PreferActiveWindowCrop && zoomRect is null,
+                false,
                 pid, cursor, _state.EnablePrivacyShield, excluded, secureRects, maxWidth, jpegQuality,
                 zoomRect?.Center, zoomRect is { } zr ? new SizeD(zr.Width, zr.Height) : null, retryMarker, ct).ConfigureAwait(false);
         }
@@ -4414,7 +4466,7 @@ public sealed class JarvisOrchestrator : IDisposable
     {
         if (string.IsNullOrEmpty(message)) return string.Empty;
         var cleaned = message;
-        SecretAccount[] accounts = [SecretAccount.Anthropic, SecretAccount.OpenAI, SecretAccount.OpenRouter, SecretAccount.Custom, SecretAccount.Jev, SecretAccount.GeminiDecision, SecretAccount.Groq];
+        SecretAccount[] accounts = [SecretAccount.Anthropic, SecretAccount.OpenAI, SecretAccount.OpenRouter, SecretAccount.Custom, SecretAccount.Jev, SecretAccount.GeminiDecision];
         foreach (var acct in accounts)
         {
             try
@@ -4485,10 +4537,12 @@ public sealed class JarvisOrchestrator : IDisposable
     private SafetyOutboundContext SnapshotOutboundContext(string? windowTitle, string? browserUrl = null)
     {
         string typed;
+        string spoken;
         HashSet<string> urls;
         lock (_lock)
         {
             typed = _pendingTypedText;
+            spoken = _spokenCommand;
             urls = new HashSet<string>(_searchResultUrls, StringComparer.OrdinalIgnoreCase);
         }
         return new SafetyOutboundContext(
@@ -4497,7 +4551,8 @@ public sealed class JarvisOrchestrator : IDisposable
             ConfirmSends: _state.ConfirmSends,
             GuardUnrequestedLinks: _state.GuardUnrequestedLinks,
             SearchResultUrls: urls,
-            BrowserUrl: browserUrl ?? string.Empty);
+            BrowserUrl: browserUrl ?? string.Empty,
+            UserAskedToSubmit: SubmitPolicy.CommandAsksToSubmit(spoken));
     }
 
     private static string ExtractBrowserUrlFromCdp(string? cdpInfo)
@@ -4597,6 +4652,10 @@ public sealed class JarvisOrchestrator : IDisposable
         }
     }
 
+    /// <summary>
+    /// The completion check runs on this computer: when the model named text that should be visible once the task
+    /// worked, Benson looks for it and speaks up if it is missing. It never asks the model to check.
+    /// </summary>
     private async Task RunPostDoneCompletionCheckAsync(
         CompletionCheckMode mode,
         string goal,
@@ -4630,52 +4689,6 @@ public sealed class JarvisOrchestrator : IDisposable
                         action: () => HandleUserCommand(CompletionCheck.RetryCommand));
                 }
                 return;
-            }
-
-            if (mode.Kind == CompletionCheckModeKind.Model)
-            {
-                await Task.Delay(250, ct).ConfigureAwait(false);
-                if (IsPausedByUser || ct.IsCancellationRequested)
-                    return;
-                var front = _ax.GetFrontmostApp();
-                var excluded = _state.ExcludedAppNameSet();
-                var cursor = _input.CurrentMouseLocation();
-                var frame = await CaptureFrameSafeAsync(front.Pid, cursor, excluded, null, null, null, 1024, ct).ConfigureAwait(false);
-                if (frame is null)
-                    return;
-                var b64 = Convert.ToBase64String(frame.JpegData);
-                var checkMsg = new ConversationMessage(
-                    ConversationRole.User,
-                    CompletionCheck.ModelCheckPrompt(goal),
-                    imageBase64: b64,
-                    imageWidth: (int)frame.EncodedSize.Width,
-                    imageHeight: (int)frame.EncodedSize.Height);
-                var checkModel = route.ModelIdFor(ModelTier.Vision);
-                var checkPayload = new LLMRequestPayload(
-                    JarvisPrompts.SystemPrompt,
-                    [checkMsg],
-                    checkModel,
-                    route.ApiKey,
-                    ModelTier.Vision,
-                    ReasoningEffortLevel.Low,
-                    route.CustomBaseUrl,
-                    route.IsLocal,
-                    EnableWebSearch: false);
-                var checkRes = await route.Client.ExecutePlanAsync(checkPayload, ct).ConfigureAwait(false);
-                _state.RecordUsage(checkRes.Usage.InputTokens, checkRes.Usage.CachedReadTokens, checkRes.Usage.OutputTokens, checkRes.Usage.EstimatedUsd);
-                var (confirmed, missing) = CompletionCheck.ModelVerdict(checkRes.Plan);
-                if (!confirmed && !ct.IsCancellationRequested)
-                {
-                    var reply = CompletionCheck.ModelUnconfirmedReply(missing);
-                    _state.AppendLog($"Completion check: {reply}");
-                    _state.ShowReply(
-                        reply,
-                        10.0,
-                        speak: true,
-                        avoidRect: ResolveCurrentReplyAvoidRect(lastActionLogical, new SizeD(1920, 1080)),
-                        actionLabel: "Retry",
-                        action: () => HandleUserCommand(CompletionCheck.RetryCommand));
-                }
             }
         }
         catch (OperationCanceledException) { }
@@ -4714,7 +4727,38 @@ public sealed class JarvisOrchestrator : IDisposable
         return approved;
     }
 
-    private Task<bool> RequestConfirmationCoreAsync(SafetyRisk risk) =>
+    /// <summary>
+    /// True, after saying why, when the front browser tab shows a bank, payment or password manager site or a site the
+    /// user hides: Benson does not look at it or act in it.
+    /// </summary>
+    private bool StopForSensitiveSite(RunTracker run)
+    {
+        if (SensitiveSiteGuard.Shared.RefusalForFrontmostApp() is not { } refusal) return false;
+        run.Outcome = TaskRunOutcome.Stopped;
+        run.Detail = "sensitive site";
+        _state.AppendLog($"Benson: {refusal}");
+        _state.PendingConfirmation = null;
+        _state.LiveStatusText = string.Empty;
+        _state.Phase = JarvisPhase.Sleeping;
+        _overlay.SyncStatusPillNow();
+        _state.ShowReply(refusal, 6.0, speak: true);
+        return true;
+    }
+
+    /// <summary>Ends the current command for a spending limit and says why.</summary>
+    private void EndTaskForSpending(string message, Guid taskId)
+    {
+        _state.AppendLog($"Benson: {message}");
+        _state.PendingConfirmation = null;
+        _state.LiveStatusText = string.Empty;
+        _state.Phase = JarvisPhase.Sleeping;
+        _overlay.SyncStatusPillNow();
+        _cues.Play(SoundCue.Done);
+        _state.ShowReply(message, 14.0, speak: true);
+        CancelActiveCtsIfMatches(taskId);
+    }
+
+    private Task<bool> RequestConfirmationCoreAsync(SafetyRisk risk, string? spokenPrompt = null) =>
         _safety.RequestVerbalConfirmationAsync(
             risk,
             _state.RequireVoiceConfirmation,
@@ -4724,7 +4768,8 @@ public sealed class JarvisOrchestrator : IDisposable
             () => _cues.Play(SoundCue.Confirm),
             msg => { if (_state.VoiceReplyChoice != DarianVoiceChoice.Off) _tts.Speak(msg, _state.VoiceReplyChoice, _state.EnableTtsBargeIn, _setMicMuted, _setBargeIn); },
             _tts.Stop,
-            _state.AppendLog);
+            _state.AppendLog,
+            spokenPrompt: spokenPrompt);
 
     private static string NormalizeCmd(string s) =>
         string.Join(" ", s.ToLowerInvariant().Split((char[]?)null, StringSplitOptions.RemoveEmptyEntries));
@@ -4797,7 +4842,6 @@ public sealed class JarvisOrchestrator : IDisposable
         ProviderRoute? OpenAiRoute()
         {
             if (string.IsNullOrEmpty(oaiKey)) return null;
-            OpenAIClient.Shared.UseFastMode = _state.UseOpenAIFastMode;
             LlmFallbackTarget? fallback = !string.IsNullOrEmpty(antKey)
                 ? new LlmFallbackTarget("Anthropic", AnthropicClient.Shared, antKey, null, _state.AnthropicFastModel, _state.AnthropicFastModel, _state.AnthropicDeepModel)
                 : null;

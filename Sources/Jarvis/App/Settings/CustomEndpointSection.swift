@@ -1,8 +1,7 @@
 import SwiftUI
 
-/// The optional local or custom OpenAI-compatible endpoint (Ollama, LM Studio, MLX, oMLX, vLLM,
-/// Vercel AI Gateway). Shown in the main area while it is the active provider, otherwise under
-/// "Show advanced" on Model & Keys.
+/// The local or custom OpenAI-compatible endpoint (Ollama, LM Studio, MLX, oMLX, vLLM, Vercel AI Gateway),
+/// shown while "Local or custom" is the provider. Its click scale is under Show advanced.
 struct CustomEndpointSection: View {
     @ObservedObject var appState: AppState
     var focusedField: FocusState<ModelKeysSettingsPage.Field?>.Binding
@@ -14,12 +13,9 @@ struct CustomEndpointSection: View {
     let keyStatusNote: String?
     let keyStatusIsWarning: Bool
     let isCheckingKey: Bool
-    let onToggle: (Bool) -> Void
     let onSaveKey: () -> Void
     let onClearKey: () -> Void
     let onDismissFocus: () -> Void
-    /// False while the endpoint is the active provider: the Provider section's "Use Cloud" turns it off.
-    var showsToggle: Bool = true
 
     private var isGeminiCustomEndpoint: Bool {
         let u = appState.customBaseURL.lowercased()
@@ -47,18 +43,6 @@ struct CustomEndpointSection: View {
 
     var body: some View {
         Section {
-            if showsToggle {
-                SettingsToggle(
-                    title: "Use a local or custom endpoint",
-                    detail: "Experimental. Any OpenAI-compatible server, such as Ollama, LM Studio, MLX, vLLM or Vercel AI Gateway.",
-                    isOn: Binding(
-                        get: { appState.providerChoice == .custom },
-                        set: { onToggle($0) }
-                    ),
-                    entry: SettingsIndex.customEndpoint
-                )
-            }
-
             if appState.providerChoice == .custom {
                 if let warning = customEndpointWarning {
                     SettingsNote(text: warning, systemImage: "exclamationmark.triangle.fill", tint: .orange)
@@ -87,7 +71,7 @@ struct CustomEndpointSection: View {
                 } label: {
                     SettingLabel(title: "Presets", detail: "Fills in the server and model for you.")
                 }
-                .settingAnchor(showsToggle ? nil : SettingsIndex.customEndpoint)
+                .settingAnchor(SettingsIndex.customEndpoint)
 
                 SettingsRow(title: "Base URL", detail: "Where the server listens.") {
                     TextField("Base URL", text: $appState.customBaseURL, prompt: Text("http://localhost:11434/v1"))
@@ -157,17 +141,6 @@ struct CustomEndpointSection: View {
                     }
                 }
 
-                Picker(selection: $appState.customCoordinateSpace) {
-                    ForEach(ModelCoordinateSpace.allCases) { space in
-                        Text(space.shortLabel).tag(space)
-                    }
-                } label: {
-                    SettingLabel(title: "Click coordinates", detail: coordinateDetail)
-                }
-                .pickerStyle(.segmented)
-                .help("Click coordinate scale for custom models. Auto picks 0-1000 for Gemini, Qwen3+, Holo, and GUI-Owl; 0-1 for Moondream; exact pixels otherwise.")
-                .accessibilityLabel("Click coordinates")
-
                 SettingsKeyRow(
                     title: "API key",
                     detail: keyStatusNote ?? (appState.hasCustomKey && customEndpointIsLocalHTTP
@@ -193,19 +166,8 @@ struct CustomEndpointSection: View {
                 }
             }
         } header: {
-            Text("Custom endpoint")
+            Text("Local or custom endpoint")
         }
-    }
-
-    private var coordinateDetail: String {
-        if appState.customCoordinateSpace == .auto {
-            let resolved = appState.customCoordinateSpace.resolved(
-                modelID: appState.customModelID,
-                baseURL: appState.customBaseURL
-            )
-            return "Auto is using \(resolved.shortLabel) for this model."
-        }
-        return "The scale the model answers clicks in."
     }
 
     private func presetChip(_ title: String, url: String, model: String) -> some View {

@@ -603,7 +603,7 @@ public actor SystemToolsEngine {
         }
 
         guard let appURL = Self.resolveTrustedAppURL(named: trimmed) else {
-            return ToolExecResult(ok: false, output: "App not found in Applications: \(trimmed)")
+            return ToolExecResult(ok: false, output: Self.appNotFound(trimmed, excludedAppNames: excludedAppNames, privacyShieldEnabled: privacyShieldEnabled))
         }
 
         let displayName = appURL.deletingPathExtension().lastPathComponent
@@ -614,6 +614,13 @@ public actor SystemToolsEngine {
         }
 
         return await Self.launchTrustedApp(at: appURL, displayName: displayName)
+    }
+
+    /// Not a dead end: what the name sounds like, among apps and sites that exist.
+    private nonisolated static func appNotFound(_ name: String, excludedAppNames: Set<String>, privacyShieldEnabled: Bool) -> String {
+        let real = NameCatalog.installedApps(excluding: excludedAppNames, privacyShieldEnabled: privacyShieldEnabled) + NameCatalog.sites(opened: OpenedSites.all())
+        let closest = NameMatcher.match(name, among: real).closest
+        return "App not found in Applications: \(name)." + (closest.isEmpty ? "" : " It sounds like: \(NameCatalog.list(closest)).")
     }
 
     private nonisolated static func launchTrustedApp(at appURL: URL, displayName: String) async -> ToolExecResult {
@@ -630,7 +637,7 @@ public actor SystemToolsEngine {
         }
     }
 
-    private nonisolated static func resolveTrustedAppURL(named rawName: String) -> URL? {
+    nonisolated static func resolveTrustedAppURL(named rawName: String) -> URL? {
         let cacheKey = rawName.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
         guard !cacheKey.isEmpty else { return nil }
         return lookupCache.getAppURL(key: cacheKey) {
@@ -735,10 +742,21 @@ public actor SystemToolsEngine {
             return ToolExecResult(ok: false, output: "Blocked unsafe URL scheme: \(raw)")
         }
 
+        OpenedSites.record(normalized, isHidden: SensitiveSiteGuard.shared.isHiddenSite(url: normalized))
         let browser = Self.preferredBrowserName()
         if let rawHost = url.host?.lowercased(), !rawHost.isEmpty {
             let cleanHost = rawHost.hasPrefix("www.") ? String(rawHost.dropFirst(4)) : rawHost
             let isRootNav = (url.path.isEmpty || url.path == "/") && url.query == nil && url.fragment == nil
+
+            // Fast-path 0: Benson's extension in that browser reuses a tab on the same site or opens a new one.
+            if let opened = await BrowserPageAgent.shared.openURL(
+                normalized,
+                inBrowserNamed: browser,
+                activate: activateBrowser,
+                keepPathIfRoot: isRootNav
+            ) {
+                return ToolExecResult(ok: true, output: opened)
+            }
 
             // Fast-path 1: Instant loopback CDP tab activation & navigation (both root and non-root paths,
             // independent of the AppleScript toggle), activating whichever browser actually serves `cdpPort`.
@@ -858,6 +876,182 @@ public actor SystemToolsEngine {
         let ok = target.terminate()
         let display = target.localizedName ?? trimmed
         return ToolExecResult(ok: ok, output: ok ? "Closed \(display)" : "Could not close \(display)")
+    }
+
+    /// Deterministic list of open browser tabs (CDP fast path, falling back to precompiled AppleScript).
+    public func listBrowserTabs(allowAppleScript: Bool = true, cdpPort: Int? = nil) async -> ToolExecResult {
+        let browser = Self.preferredBrowserName()
+        if let port = cdpPort {
+            let safePort = Self.clampedPort(port)
+            let tabs = await listCDPTabs(port: safePort)
+            if !tabs.isEmpty {
+                let lines = tabs.prefix(30).enumerated().map { idx, t in
+                    "\(idx + 1). \"\(t.title.prefix(70))\" (\(Self.sanitizedTabURL(t.url)))"
+                }
+                return ToolExecResult(ok: true, output: "OPEN TABS (\(tabs.count) via CDP):\n" + lines.joined(separator: "\n"))
+            }
+        }
+        guard allowAppleScript,
+              Self.isBrowserRunning(named: browser),
+              (browser == "Brave Browser" || browser == "Google Chrome" || browser == "Safari" || browser == "Arc"),
+              let snap = await PrecompiledBrowserAppleScriptRunner.shared.fetchBulkTabSnapshot(browser: browser) else {
+            return ToolExecResult(ok: false, output: "Could not read tabs from \(browser).")
+        }
+        var lines: [String] = []
+        var idx = 1
+        for (wIdx, tabs) in snap.windows.enumerated() {
+            // Bank, password manager and hidden sites are left out, as in the debugging-port list.
+            for tabURL in tabs where !SensitiveSiteGuard.shared.isHiddenSite(url: tabURL) {
+                guard lines.count < 30 else { break }
+                let marker = (!snap.activeURL.isEmpty && tabURL == snap.activeURL) ? " *active" : ""
+                lines.append("\(idx). [W\(wIdx + 1)] \(Self.sanitizedTabURL(tabURL))\(marker)")
+                idx += 1
+            }
+        }
+        guard !lines.isEmpty else {
+            return ToolExecResult(ok: true, output: "No open tabs in \(browser).")
+        }
+        return ToolExecResult(ok: true, output: "OPEN TABS in \(browser) (\(lines.count)):\n" + lines.joined(separator: "\n"))
+    }
+
+    /// Open tabs in the default browser as title and address (AppleScript gives no titles). Hidden sites are left out.
+    public func openTabs(allowAppleScript: Bool, cdpPort: Int?) async -> [(title: String, url: String)] {
+        if let port = cdpPort {
+            let tabs = await listCDPTabs(port: Self.clampedPort(port))
+            if !tabs.isEmpty { return tabs.prefix(80).map { ($0.title, $0.url) } }
+        }
+        let browser = Self.preferredBrowserName()
+        guard allowAppleScript,
+              Self.isBrowserRunning(named: browser),
+              (browser == "Brave Browser" || browser == "Google Chrome" || browser == "Safari" || browser == "Arc"),
+              let snap = await PrecompiledBrowserAppleScriptRunner.shared.fetchBulkTabSnapshot(browser: browser) else { return [] }
+        return snap.windows.flatMap { $0 }.filter { !SensitiveSiteGuard.shared.isHiddenSite(url: $0) }.prefix(80).map { ("", $0) }
+    }
+
+    /// Deterministically switches to an open browser tab matching `query` (by 1-based index, domain/URL, or title).
+    public func switchBrowserTab(
+        matching query: String,
+        allowAppleScript: Bool = true,
+        cdpPort: Int? = nil
+    ) async -> ToolExecResult {
+        let q = query.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !q.isEmpty else { return ToolExecResult(ok: false, output: "Missing tab query") }
+        let qLow = q.lowercased()
+        let numericIdx = Int(q)
+        let browser = Self.preferredBrowserName()
+
+        if let port = cdpPort {
+            let safePort = Self.clampedPort(port)
+            let tabs = await listCDPTabs(port: safePort)
+            if !tabs.isEmpty {
+                let match: CDPTab? = {
+                    if let n = numericIdx, n >= 1, n <= tabs.count { return tabs[n - 1] }
+                    return tabs.first(where: { Self.tabURLMatchesHost($0.url, targetHost: qLow) })
+                        ?? tabs.first(where: { $0.title.lowercased().contains(qLow) || $0.url.lowercased().contains(qLow) })
+                }()
+                if let match,
+                   Self.isValidCDPTabID(match.id),
+                   let activateURL = URL(string: "http://127.0.0.1:\(safePort)/json/activate/\(match.id)"),
+                   let (_, resp) = try? await session.data(from: activateURL),
+                   let http = resp as? HTTPURLResponse,
+                   (200..<300).contains(http.statusCode) {
+                    let serving = await resolveCDPBrowserName(port: safePort, fallback: browser)
+                    Self.activateRunningBrowser(named: serving)
+                    return ToolExecResult(ok: true, output: "Switched to tab \"\(match.title.prefix(60))\" in \(serving)")
+                }
+            }
+        }
+
+        guard allowAppleScript,
+              Self.isBrowserRunning(named: browser),
+              (browser == "Brave Browser" || browser == "Google Chrome" || browser == "Safari" || browser == "Arc"),
+              let snap = await PrecompiledBrowserAppleScriptRunner.shared.fetchBulkTabSnapshot(browser: browser) else {
+            return ToolExecResult(ok: false, output: "Could not switch tab matching \"\(q.prefix(60))\" in \(browser).")
+        }
+
+        var flat: [(w: Int, t: Int, url: String)] = []
+        for (wZero, tabs) in snap.windows.enumerated() {
+            for (tZero, url) in tabs.enumerated() where !SensitiveSiteGuard.shared.isHiddenSite(url: url) {
+                flat.append((wZero + 1, tZero + 1, url))
+            }
+        }
+        let target: (w: Int, t: Int, url: String)? = {
+            if let n = numericIdx, n >= 1, n <= flat.count { return flat[n - 1] }
+            return flat.first(where: { Self.tabURLMatchesHost($0.url, targetHost: qLow) })
+                ?? flat.first(where: { $0.url.lowercased().contains(qLow) })
+        }()
+        guard let target else {
+            return ToolExecResult(ok: false, output: "No open tab matching \"\(q.prefix(60))\" in \(browser).")
+        }
+        let ok = await PrecompiledBrowserAppleScriptRunner.shared.focusTab(
+            browser: browser,
+            windowIndex: target.w,
+            tabIndex: target.t,
+            targetURL: target.url,
+            keepPath: true,
+            activateBrowser: true
+        )
+        return ToolExecResult(
+            ok: ok,
+            output: ok ? "Switched to tab \(Self.sanitizedTabURL(target.url)) in \(browser)" : "Failed to focus matching tab in \(browser)"
+        )
+    }
+
+    /// Closes an open browser tab matching a query (domain, URL fragment, or title).
+    public func closeBrowserTabMatching(
+        query: String,
+        allowAppleScript: Bool = true,
+        cdpPort: Int? = nil
+    ) async -> ToolExecResult {
+        let q = query.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !q.isEmpty else { return ToolExecResult(ok: false, output: "Missing tab query to close") }
+        let qLow = q.lowercased()
+        let browser = Self.preferredBrowserName()
+
+        if let port = cdpPort {
+            let safePort = Self.clampedPort(port)
+            let tabs = await listCDPTabs(port: safePort)
+            if let match = tabs.first(where: { Self.tabURLMatchesHost($0.url, targetHost: qLow) })
+                ?? tabs.first(where: { $0.title.lowercased().contains(qLow) || $0.url.lowercased().contains(qLow) }),
+               Self.isValidCDPTabID(match.id),
+               let closeURL = URL(string: "http://127.0.0.1:\(safePort)/json/close/\(match.id)"),
+               let (_, resp) = try? await session.data(from: closeURL),
+               let http = resp as? HTTPURLResponse,
+               (200..<300).contains(http.statusCode) {
+                evictPooledCDPSocket(port: safePort, tabID: match.id)
+                let serving = await resolveCDPBrowserName(port: safePort, fallback: browser)
+                return ToolExecResult(ok: true, output: "Closed tab \"\(match.title.prefix(60))\" in \(serving)")
+            }
+        }
+
+        if q.contains(".") {
+            let res = await closeBrowserTab(matchingURL: q, allowAppleScript: allowAppleScript, cdpPort: cdpPort)
+            if res.ok { return res }
+        }
+
+        guard allowAppleScript,
+              Self.isBrowserRunning(named: browser),
+              (browser == "Brave Browser" || browser == "Google Chrome" || browser == "Safari" || browser == "Arc"),
+              let snap = await PrecompiledBrowserAppleScriptRunner.shared.fetchBulkTabSnapshot(browser: browser) else {
+            return ToolExecResult(ok: false, output: "No matching tab closed for \"\(q.prefix(60))\".")
+        }
+        for (wZero, tabs) in snap.windows.enumerated() {
+            for tZero in stride(from: tabs.count - 1, through: 0, by: -1)
+            where !SensitiveSiteGuard.shared.isHiddenSite(url: tabs[tZero]) {
+                if Self.tabURLMatchesHost(tabs[tZero], targetHost: qLow) || tabs[tZero].lowercased().contains(qLow) {
+                    let closed = await PrecompiledBrowserAppleScriptRunner.shared.closeTab(
+                        browser: browser,
+                        windowIndex: wZero + 1,
+                        tabIndex: tZero + 1
+                    )
+                    return ToolExecResult(
+                        ok: closed,
+                        output: closed ? "Closed tab \(Self.sanitizedTabURL(tabs[tZero])) in \(browser)" : "Failed to close tab in \(browser)"
+                    )
+                }
+            }
+        }
+        return ToolExecResult(ok: false, output: "No open tab matching \"\(q.prefix(60))\" found in \(browser).")
     }
 
     /// Closes an open browser tab matching a website's exact domain (CDP fast-path or timeout-bounded AppleScript).
@@ -1257,8 +1451,10 @@ public actor SystemToolsEngine {
                 proc.arguments = arguments
 
                 if sanitizedEnvironment {
+                    // System tools come first, so a read-only command name always runs the system's own binary;
+                    // Homebrew's tools are still found after them.
                     proc.environment = [
-                        "PATH": "/usr/bin:/bin:/usr/sbin:/sbin",
+                        "PATH": "/usr/bin:/bin:/usr/sbin:/sbin:/opt/homebrew/bin:/usr/local/bin",
                         "HOME": FileManager.default.homeDirectoryForCurrentUser.path,
                         "LANG": "en_US.UTF-8",
                         "TERM": "dumb"
@@ -1373,7 +1569,8 @@ public actor SystemToolsEngine {
             let status = (response as? HTTPURLResponse)?.statusCode ?? 0
             guard (200..<300).contains(status) else { return [] }
             let tabs = try JSONDecoder().decode([CDPTab].self, from: data)
-            return tabs.filter { $0.type == "page" }
+            // Bank, payment and password manager tabs (and sites the user hides) are never listed or read.
+            return tabs.filter { $0.type == "page" && !SensitiveSiteGuard.shared.isHiddenSite(url: $0.url) }
         } catch {
             return []
         }
@@ -1729,7 +1926,7 @@ public actor SystemToolsEngine {
         return await runAppleScript(script, arguments: [js])
     }
 
-    // MARK: - C3 + C13: Smart Browser DOM Snapshot & Zero-Hijack Background CDP Worker
+    // MARK: - C13: Zero-Hijack Background CDP Worker
 
     private func sendCDPCommand(
         method: String,
@@ -1804,175 +2001,6 @@ public actor SystemToolsEngine {
         }
         let json = res.output.data(using: .utf8).flatMap { try? JSONSerialization.jsonObject(with: $0) as? [String: Any] }
         return (res.ok, json, String(res.output.prefix(3000)), tab)
-    }
-
-    private struct CDPDOMItem: Decodable {
-        let tag: String
-        let label: String
-        let cx: Double
-        let cy: Double
-        let w: Double
-        let h: Double
-    }
-
-    /// C3: Compact read-only viewport DOM snapshot over loopback CDP (`Runtime.evaluate`) extracting visible,
-    /// unoccluded interactive controls across light DOM, open `shadowRoot`s, and same-origin `iframe`s
-    /// (strictly skipping password fields!). When both `webAreaOrigin` and `frame` are provided, projects
-    /// viewport CSS coordinates into the attached screenshot's pixel coordinate space.
-    public func captureCDPInteractiveDOM(
-        port: Int = 9222,
-        preferredWindowTitle: String? = nil,
-        maxElements: Int = 40,
-        webAreaOrigin: CGPoint? = nil,
-        frame: CapturedFrame? = nil
-    ) async -> String? {
-        let cap = max(5, min(60, maxElements))
-        let js = #"""
-        (() => {
-          const vw = window.innerWidth || 1280, vh = window.innerHeight || 800;
-          const cap = \#(cap);
-          const maxVisited = 2500;
-          const maxDepth = 16;
-          const selector = 'a,button,input,textarea,select,[role="button"],[role="link"],[role="tab"],[role="menuitem"],[role="checkbox"],[role="switch"],[role="textbox"],[role="combobox"],[contenteditable="true"],[contenteditable=""]';
-          const out = [];
-          const seen = new Set();
-          let visited = 0;
-
-          function isVisibleAndUnoccluded(el, doc, win, ox, oy, ownerFrame, r) {
-            if (r.width < 6 || r.height < 6) return false;
-            const gx0 = ox + r.left, gy0 = oy + r.top, gx1 = ox + r.right, gy1 = oy + r.bottom;
-            if (gy1 < 0 || gy0 > vh || gx1 < 0 || gx0 > vw) return false;
-            const st = win.getComputedStyle(el);
-            if (!st || st.visibility === 'hidden' || st.display === 'none' || parseFloat(st.opacity) === 0 || st.pointerEvents === 'none') return false;
-            const lcx = Math.min(Math.max(r.left + r.width / 2, 1), Math.max(1, (win.innerWidth || vw) - 1));
-            const lcy = Math.min(Math.max(r.top + r.height / 2, 1), Math.max(1, (win.innerHeight || vh) - 1));
-            const gcx = ox + lcx, gcy = oy + lcy;
-            if (gcx < 0 || gcx > vw || gcy < 0 || gcy > vh) return false;
-            if (ownerFrame && typeof document.elementFromPoint === 'function') {
-              const outerHit = document.elementFromPoint(gcx, gcy);
-              if (outerHit && outerHit !== ownerFrame && !ownerFrame.contains(outerHit)) return false;
-            }
-            const root = el.getRootNode ? el.getRootNode() : doc;
-            if (typeof doc.elementFromPoint === 'function') {
-              const topHit = doc.elementFromPoint(lcx, lcy);
-              if (topHit && topHit !== el && !el.contains(topHit)) {
-                let inHost = false;
-                let cur = root;
-                while (cur && cur.host) {
-                  if (cur.host === topHit || topHit.contains(cur.host)) { inHost = true; break; }
-                  cur = cur.host.getRootNode ? cur.host.getRootNode() : null;
-                }
-                if (!inHost) return false;
-                if (root !== doc && typeof root.elementFromPoint === 'function') {
-                  const shHit = root.elementFromPoint(lcx, lcy);
-                  if (shHit && shHit !== el && !el.contains(shHit)) return false;
-                }
-              }
-            }
-            return true;
-          }
-
-          function walkRoot(root, doc, win, ox, oy, ownerFrame, depth) {
-            if (!root || depth > maxDepth || out.length >= cap || visited >= maxVisited) return;
-            let all;
-            try { all = root.querySelectorAll('*'); } catch (e) { return; }
-            for (const el of all) {
-              if (out.length >= cap || visited >= maxVisited) break;
-              visited++;
-              const tag = el.tagName;
-              if (el.getAttribute && el.getAttribute('aria-hidden') === 'true') continue;
-              if (tag === 'IFRAME' || tag === 'FRAME') {
-                try {
-                  const cDoc = el.contentDocument;
-                  if (cDoc) {
-                    const fr = el.getBoundingClientRect();
-                    if (fr.width >= 10 && fr.height >= 10) {
-                      walkRoot(cDoc, cDoc, cDoc.defaultView || win, ox + fr.left, oy + fr.top, ownerFrame || el, depth + 1);
-                    }
-                  }
-                } catch (e) {}
-                continue;
-              }
-              if (!seen.has(el) && el.matches && el.matches(selector)) {
-                seen.add(el);
-                if (tag === 'INPUT') {
-                  const t = (el.type || '').toLowerCase();
-                  if (t === 'password' || t === 'hidden') continue;
-                }
-                if (el.disabled) continue;
-                const r = el.getBoundingClientRect();
-                if (isVisibleAndUnoccluded(el, doc, win, ox, oy, ownerFrame, r)) {
-                  const label = (el.getAttribute('aria-label') || el.innerText || el.getAttribute('placeholder') || el.getAttribute('title') || el.name || '').replace(/\s+/g, ' ').trim().slice(0, 64);
-                  if (label || tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT') {
-                    const role = el.getAttribute('role') || tag.toLowerCase();
-                    out.push({
-                      tag: role.toLowerCase(),
-                      label: label,
-                      cx: ox + r.left + r.width / 2,
-                      cy: oy + r.top + r.height / 2,
-                      w: r.width,
-                      h: r.height
-                    });
-                  }
-                }
-              }
-              if (el.shadowRoot) {
-                walkRoot(el.shadowRoot, doc, win, ox, oy, ownerFrame, depth + 1);
-              }
-            }
-          }
-
-          walkRoot(document, document, window, 0, 0, null, 0);
-          return JSON.stringify(out);
-        })()
-        """#
-        let resp = await sendCDPCommand(
-            method: "Runtime.evaluate",
-            params: ["expression": js, "returnByValue": true],
-            port: port,
-            preferredWindowTitle: preferredWindowTitle,
-            timeoutSeconds: 1.5
-        )
-        guard resp.ok,
-              let resultObj = resp.rawJSON?["result"] as? [String: Any],
-              let inner = resultObj["result"] as? [String: Any],
-              let val = inner["value"] as? String,
-              let jsonData = val.data(using: .utf8),
-              let items = try? JSONDecoder().decode([CDPDOMItem].self, from: jsonData),
-              !items.isEmpty else {
-            return nil
-        }
-
-        let canProject: Bool = {
-            guard webAreaOrigin != nil, let frame else { return false }
-            return frame.logicalBounds.width > 0 && frame.logicalBounds.height > 0
-                && frame.encodedSize.width > 0 && frame.encodedSize.height > 0
-        }()
-
-        var lines: [String] = []
-        lines.reserveCapacity(items.count)
-        for item in items {
-            let safeLabel = String(PrivacyRedactor.redactText(item.label).prefix(48))
-            if canProject, let origin = webAreaOrigin, let frame {
-                let logicalPt = CGPoint(x: origin.x + item.cx, y: origin.y + item.cy)
-                if let imgPt = frame.toImagePoint(logicalPoint: logicalPt) {
-                    let sx = frame.encodedSize.width / frame.logicalBounds.width
-                    let sy = frame.encodedSize.height / frame.logicalBounds.height
-                    let pw = max(1, Int((item.w * Double(sx)).rounded()))
-                    let ph = max(1, Int((item.h * Double(sy)).rounded()))
-                    lines.append("\(item.tag) \"\(safeLabel)\" @(\(Int(imgPt.x.rounded())),\(Int(imgPt.y.rounded()))) \(pw)x\(ph)")
-                } else {
-                    lines.append("\(item.tag) \"\(safeLabel)\" [off-crop]")
-                }
-            } else {
-                lines.append("\(item.tag) \"\(safeLabel)\" @(\(Int(item.cx.rounded())),\(Int(item.cy.rounded()))) \(Int(item.w.rounded()))x\(Int(item.h.rounded()))")
-            }
-        }
-        let body = lines.joined(separator: "\n")
-        let header = canProject
-            ? "Interactive Browser DOM (coords in attached screenshot px):\n"
-            : "Interactive Browser DOM (viewport CSS px — reference only; use screenshot px for click/annotate):\n"
-        return header + String(body.prefix(3500))
     }
 
     /// C13: Zero-hijack background browser screenshot via CDP `Page.captureScreenshot` (no focus steal!).

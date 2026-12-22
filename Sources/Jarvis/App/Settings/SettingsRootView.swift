@@ -9,8 +9,11 @@ struct SettingsRootView: View {
 
     var body: some View {
         NavigationSplitView {
-            SettingsSidebar(navigator: navigator)
-                .navigationSplitViewColumnWidth(min: 200, ideal: 218, max: 280)
+            SettingsSidebar(
+                navigator: navigator,
+                entries: SettingsIndex.visibleEntries(provider: appState.providerChoice, openRouterModelID: appState.openRouterModelID)
+            )
+            .navigationSplitViewColumnWidth(min: 200, ideal: 218, max: 280)
         } detail: {
             page(navigator.page)
                 .id(navigator.page)
@@ -64,6 +67,8 @@ struct SettingsRootView: View {
 /// Pages, or while searching, the matching pages and settings.
 struct SettingsSidebar: View {
     @ObservedObject var navigator: SettingsNavigator
+    /// The searchable settings shown for the current provider.
+    var entries: [SettingsSearchEntry] = SettingsIndex.all
 
     private var isSearching: Bool {
         !SettingsSearch.tokens(navigator.searchText).isEmpty
@@ -76,8 +81,8 @@ struct SettingsSidebar: View {
         )
         List(selection: selection) {
             if isSearching {
-                let pages = SettingsSearch.pages(matching: navigator.searchText)
-                let results = SettingsSearch.results(for: navigator.searchText)
+                let pages = SettingsSearch.pages(matching: navigator.searchText, in: entries)
+                let results = SettingsSearch.results(for: navigator.searchText, in: entries)
                 if pages.isEmpty && results.isEmpty {
                     Text("No results for \u{201C}\(navigator.searchText)\u{201D}")
                         .foregroundStyle(.secondary)

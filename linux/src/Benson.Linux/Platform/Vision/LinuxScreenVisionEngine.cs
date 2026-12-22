@@ -178,10 +178,12 @@ internal sealed class LinuxScreenVisionEngine : IScreenVisionEngine
         lock (_lock) return [.. _excludedApps];
     }
 
+    // A frame taken before a browser was hidden for a sensitive site (or shown again) never matches after.
     private static string ComputeExcludedKey(IReadOnlySet<string> excluded) =>
-        excluded is null || excluded.Count == 0
+        (excluded is null || excluded.Count == 0
             ? string.Empty
-            : string.Join(",", excluded.Select(e => e.Trim().ToLowerInvariant()).Where(e => e.Length > 0).OrderBy(e => e, StringComparer.Ordinal));
+            : string.Join(",", excluded.Select(e => e.Trim().ToLowerInvariant()).Where(e => e.Length > 0).OrderBy(e => e, StringComparer.Ordinal)))
+        + $"|s{Benson.Core.Security.SensitiveSiteGuard.Shared.Generation}";
 
     private RectD[] DisplayRects()
     {

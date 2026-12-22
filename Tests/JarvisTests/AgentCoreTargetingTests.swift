@@ -93,7 +93,12 @@ final class AgentCoreTargetingTests: XCTestCase {
         XCTAssertEqual(TargetResolver.textScore(label: "Send", candidate: "send"), 100)
         XCTAssertEqual(TargetResolver.textScore(label: "Send", candidate: "Send message"), 70)
         XCTAssertEqual(TargetResolver.textScore(label: "message", candidate: "Send message now"), 55)
-        XCTAssertEqual(TargetResolver.textScore(label: "end", candidate: "Send"), 40)
+        // Short labels (<5 chars) require whole-word boundaries so "OK" != "Bookmark", "end" != "Send".
+        XCTAssertEqual(TargetResolver.textScore(label: "end", candidate: "Send"), 0)
+        XCTAssertEqual(TargetResolver.textScore(label: "OK", candidate: "Bookmark"), 0)
+        XCTAssertEqual(TargetResolver.textScore(label: "Back", candidate: "Feedback"), 0)
+        XCTAssertEqual(TargetResolver.textScore(label: "Go", candidate: "Google"), 0)
+        XCTAssertEqual(TargetResolver.textScore(label: "Play", candidate: "Display"), 0)
         XCTAssertEqual(TargetResolver.textScore(label: "Send message", candidate: "Send"), 35)
         XCTAssertEqual(TargetResolver.textScore(label: "Export", candidate: "Send"), 0)
         XCTAssertEqual(TargetResolver.textScore(label: "Save...", candidate: "Save…"), 100, "trailing dots and ellipses are ignored")

@@ -61,6 +61,8 @@ public struct ClickPathRecord: Codable, Equatable, Sendable {
     public var correctedPoint: String?
     /// Time for the accessibility check under the point.
     public var checkMs: Int?
+    /// Smart waiting saw no change on screen or in accessibility after the click (nil when it did, or did not look).
+    public var changedNothing: Bool?
 
     public init(at: Date = Date(), op: String, path: ClickPath, ms: Int, localConfidence: Double? = nil, localNote: String? = nil, target: String? = nil, failed: Bool = false) {
         self.at = at

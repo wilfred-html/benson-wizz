@@ -456,48 +456,47 @@ final class VoiceTurnPolicyTests: XCTestCase {
         let usb = AudioInputDeviceInfo(deviceID: 12, uid: "USB-Mic", name: "Studio Mic", isBuiltIn: false, isBluetooth: false)
         let all = [builtIn, airpods, usb]
 
-        // Nothing configured: follow macOS, exactly as before.
+        // Automatic input with AirPods as the macOS default: the built-in mic, so AirPods keep full-quality sound.
         XCTAssertEqual(
-            AudioInputDevices.resolve(devices: all, preferredUID: "", preferBuiltInWithBluetooth: false, outputIsBluetooth: true, defaultInputUID: "AirPods-In"),
-            .followSystemDefault
+            AudioInputDevices.resolve(devices: all, preferredUID: "", defaultInputUID: "AirPods-In"),
+            .use(builtIn)
         )
-        // A picked device wins.
+        // A mic picked in Settings always wins, Bluetooth included.
         XCTAssertEqual(
-            AudioInputDevices.resolve(devices: all, preferredUID: "USB-Mic", preferBuiltInWithBluetooth: true, outputIsBluetooth: true, defaultInputUID: "AirPods-In"),
+            AudioInputDevices.resolve(devices: all, preferredUID: "USB-Mic", defaultInputUID: "AirPods-In"),
             .use(usb)
         )
-        // Bluetooth output (or input) with the preference on: built-in mic.
         XCTAssertEqual(
-            AudioInputDevices.resolve(devices: all, preferredUID: "", preferBuiltInWithBluetooth: true, outputIsBluetooth: true, defaultInputUID: "BuiltInMic"),
+            AudioInputDevices.resolve(devices: all, preferredUID: "AirPods-In", defaultInputUID: "AirPods-In"),
+            .use(airpods)
+        )
+        // A wired or built-in default is left alone.
+        XCTAssertEqual(
+            AudioInputDevices.resolve(devices: all, preferredUID: "", defaultInputUID: "USB-Mic"),
+            .followSystemDefault
+        )
+        XCTAssertEqual(
+            AudioInputDevices.resolve(devices: all, preferredUID: "", defaultInputUID: "BuiltInMic"),
+            .followSystemDefault
+        )
+        // No built-in mic (Mac mini, Mac Studio) or the lid closed: the Bluetooth mic, as before.
+        XCTAssertEqual(
+            AudioInputDevices.resolve(devices: [airpods, usb], preferredUID: "", defaultInputUID: "AirPods-In"),
+            .followSystemDefault
+        )
+        XCTAssertEqual(
+            AudioInputDevices.resolve(devices: all, preferredUID: "", defaultInputUID: "AirPods-In", isLidClosed: true),
+            .followSystemDefault
+        )
+        // A picked device that is unplugged falls back to the automatic rule instead of failing.
+        XCTAssertEqual(
+            AudioInputDevices.resolve(devices: [builtIn], preferredUID: "USB-Mic", defaultInputUID: "BuiltInMic"),
+            .followSystemDefault
+        )
+        XCTAssertEqual(
+            AudioInputDevices.resolve(devices: [builtIn, airpods], preferredUID: "USB-Mic", defaultInputUID: "AirPods-In"),
             .use(builtIn)
         )
-        XCTAssertEqual(
-            AudioInputDevices.resolve(devices: all, preferredUID: "", preferBuiltInWithBluetooth: true, outputIsBluetooth: false, defaultInputUID: "AirPods-In"),
-            .use(builtIn)
-        )
-        // No Bluetooth involved: leave it alone.
-        XCTAssertEqual(
-            AudioInputDevices.resolve(devices: all, preferredUID: "", preferBuiltInWithBluetooth: true, outputIsBluetooth: false, defaultInputUID: "USB-Mic"),
-            .followSystemDefault
-        )
-        // A picked device that is unplugged falls back instead of failing; so does a missing built-in mic (lid closed).
-        XCTAssertEqual(
-            AudioInputDevices.resolve(devices: [builtIn], preferredUID: "USB-Mic", preferBuiltInWithBluetooth: false, outputIsBluetooth: false, defaultInputUID: "BuiltInMic"),
-            .followSystemDefault
-        )
-        XCTAssertEqual(
-            AudioInputDevices.resolve(devices: [airpods], preferredUID: "", preferBuiltInWithBluetooth: true, outputIsBluetooth: true, defaultInputUID: "AirPods-In"),
-            .followSystemDefault
-        )
-    }
-
-    func testMediaThroughSpeakersDecision() {
-        XCTAssertTrue(SystemMediaActivity.isAudibleThroughSpeakers(outputRunning: true, outputIsHeadphones: false, outputVolume: 0.5, outputMuted: false))
-        XCTAssertTrue(SystemMediaActivity.isAudibleThroughSpeakers(outputRunning: true, outputIsHeadphones: false, outputVolume: nil, outputMuted: false))
-        XCTAssertFalse(SystemMediaActivity.isAudibleThroughSpeakers(outputRunning: false, outputIsHeadphones: false, outputVolume: 0.5, outputMuted: false))
-        XCTAssertFalse(SystemMediaActivity.isAudibleThroughSpeakers(outputRunning: true, outputIsHeadphones: true, outputVolume: 0.9, outputMuted: false))
-        XCTAssertFalse(SystemMediaActivity.isAudibleThroughSpeakers(outputRunning: true, outputIsHeadphones: false, outputVolume: 0.9, outputMuted: true))
-        XCTAssertFalse(SystemMediaActivity.isAudibleThroughSpeakers(outputRunning: true, outputIsHeadphones: false, outputVolume: 0.02, outputMuted: false))
     }
 
     func testPowerPolicyEasesOffUnderConstraint() {

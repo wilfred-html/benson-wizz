@@ -200,7 +200,7 @@ final class Tier3ExtrasTests: XCTestCase {
         XCTAssertEqual(inputItems.count, 1)
         let content = try XCTUnwrap(inputItems[0]["content"] as? [[String: Any]])
         let imageBlock = try XCTUnwrap(content.first(where: { ($0["type"] as? String) == "input_image" }))
-        XCTAssertEqual(imageBlock["detail"] as? String, "original")
+        XCTAssertEqual(imageBlock["detail"] as? String, "auto")
 
         // Fallback detail override ("high")
         let highBody = client.buildRequestBody(payload, imageDetailOverride: "high")

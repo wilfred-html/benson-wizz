@@ -3,16 +3,12 @@ import AVFoundation
 import Speech
 import SwiftUI
 
-/// Each macOS permission with its live status and a way to fix it, plus the demo and a test command.
+/// Each macOS permission with its live status and a way to fix it, and the browser extension. The demo lives
+/// in setup and the menu bar checklist; the command bar runs commands.
 struct PermissionsSettingsPage: View {
     @ObservedObject var appState: AppState
+    @ObservedObject private var browserExtension = BrowserExtensionStatus.shared
 
-    private enum Field: Hashable {
-        case manualCommand
-    }
-
-    @FocusState private var focusedField: Field?
-    @State private var manualCommand = ""
     @State private var permissionRepairNote = ""
 
     var body: some View {
@@ -78,7 +74,9 @@ struct PermissionsSettingsPage: View {
                 if SettingsActions.needsSpeechPermission(appState) {
                     permissionRow(
                         title: "Speech Recognition",
-                        detail: "Needed by Apple Speech, the engine Benson uses right now.",
+                        detail: SpeechLanguagePlan.current.usesVoicePack
+                            ? "Needed by Apple's speech recognition, which hears the wake phrase on this Mac."
+                            : "Understands commands in \(SpeechLanguagePlan.current.languageName) on this Mac.",
                         symbol: "waveform",
                         granted: appState.permissions.speechRecognition,
                         actionTitle: speechActionTitle,
@@ -88,12 +86,39 @@ struct PermissionsSettingsPage: View {
                         SettingsActions.requestSpeechRecognition(appState)
                     }
                 }
+                browserExtensionRow
             } header: {
                 Text("Optional")
             }
-
-            tryItSection
         }
+    }
+
+    /// Connected, or a link to get Benson's extension for Chromium browsers.
+    private var browserExtensionRow: some View {
+        let browsers = browserExtension.connectedBrowsers
+        let connected = !browsers.isEmpty
+        return LabeledContent {
+            if connected {
+                SettingsStatusBadge(text: "Connected", systemImage: "checkmark", tint: .green)
+                    .accessibilityLabel("Browser extension connected")
+            } else {
+                Button("Get the Extension") {
+                    NSWorkspace.shared.open(BrowserExtensionLinks.getExtension)
+                }
+                .help("Opens the Benson extension for Chrome, Brave, Edge, Arc and Vivaldi")
+            }
+        } label: {
+            HStack(spacing: 10) {
+                SettingsRowIcon(symbol: "puzzlepiece.extension.fill", tint: connected ? .green : .orange)
+                SettingLabel(
+                    title: "Browser extension",
+                    detail: connected
+                        ? "Connected in \(ListFormatter.localizedString(byJoining: browsers)). Benson uses pages through their buttons and fields, without your pointer."
+                        : "Lets Benson use web pages through their buttons and fields, without moving your pointer."
+                )
+            }
+        }
+        .settingAnchor(SettingsIndex.browserExtension)
     }
 
     private var micActionTitle: String {
@@ -186,77 +211,5 @@ struct PermissionsSettingsPage: View {
                 Text("Needs attention")
             }
         }
-    }
-
-    // MARK: - Try it
-
-    private var tryItSection: some View {
-        let demoDisabled = !SettingsActions.canTryDemo(appState)
-        let prominentDemo = SettingsActions.isSetupNeeded(appState)
-        return Section {
-            SettingsRow(
-                title: "Try the demo",
-                detail: "Previews the orb, the hand-drawn overlay and a reply card offline. No key or permissions needed.",
-                entry: SettingsIndex.tryDemo
-            ) {
-                if prominentDemo {
-                    Button {
-                        SettingsActions.tryDemo(appState)
-                    } label: {
-                        Label("Try Demo", systemImage: "play.circle")
-                    }
-                    .buttonStyle(.borderedProminent)
-                    .disabled(demoDisabled)
-                } else {
-                    Button {
-                        SettingsActions.tryDemo(appState)
-                    } label: {
-                        Label("Try Demo", systemImage: "play.circle")
-                    }
-                    .disabled(demoDisabled)
-                }
-            }
-
-            LabeledContent {
-                HStack(spacing: 8) {
-                    TextField("Test command", text: $manualCommand, prompt: Text(appState.commandShortcut.placeholder))
-                        .textFieldStyle(.roundedBorder)
-                        .labelsHidden()
-                        .multilineTextAlignment(.leading)
-                        .frame(minWidth: 200, idealWidth: 260, maxWidth: 300)
-                        .focused($focusedField, equals: .manualCommand)
-                        .onSubmit(runManual)
-                        .accessibilityLabel("Test command")
-                    Button("Run", action: runManual)
-                        .disabled(manualCommand.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
-                    if appState.phase == .acting || appState.phase == .thinking {
-                        Button("Stop", role: .destructive) {
-                            JarvisOrchestrator.shared.emergencyStop()
-                        }
-                    }
-                }
-            } label: {
-                SettingLabel(
-                    title: "Run a command",
-                    detail: (appState.commandShortcut.name.map { "\($0) opens the command bar. " } ?? "")
-                        + "\(appState.abortHotkey.displayName) stops Benson."
-                )
-            }
-            .settingAnchor(SettingsIndex.testCommand)
-
-            if let warning = appState.commandShortcut.warning {
-                SettingsNote(text: warning, systemImage: "exclamationmark.triangle.fill", tint: .orange)
-            }
-        } header: {
-            Text("Try it")
-        }
-    }
-
-    private func runManual() {
-        let cmd = manualCommand
-        guard !cmd.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return }
-        manualCommand = ""
-        focusedField = nil
-        SettingsActions.runCommand(cmd)
     }
 }

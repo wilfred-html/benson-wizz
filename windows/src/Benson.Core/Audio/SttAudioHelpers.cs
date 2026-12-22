@@ -2,7 +2,7 @@ namespace Benson.Core.Audio;
 
 /// <summary>
 /// Pure cross-platform speech-to-text audio conditioning helpers shared by Parakeet TDT,
-/// cloud STT (OpenAI / Groq), Silero VAD, and unit tests.
+/// Silero VAD, and unit tests.
 /// </summary>
 public static class SttAudioHelpers
 {

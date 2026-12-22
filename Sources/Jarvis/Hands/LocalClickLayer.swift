@@ -228,13 +228,20 @@ public enum LocalClickLayer {
 
     // MARK: - Pixels
 
-    /// One capture of a whole display at its native resolution, without Benson's own windows and without
-    /// the apps Privacy Shield hides. The image goes only to the local model.
+    /// One capture of a whole display, reusing ScreenVisionEngine's live ring buffer when healthy (~2 ms)
+    /// and falling back to cold SCScreenshotManager capture only when the ring buffer is unavailable or mismatched.
     static func captureDisplay(
         containing hint: CGPoint?,
         privacyShieldEnabled: Bool,
         excludedAppNames: Set<String>
     ) async throws -> (image: CGImage, frame: CGRect) {
+        if let ring = ScreenVisionEngine.shared.snapshotLiveRingCGImage(
+            containing: hint,
+            privacyShieldEnabled: privacyShieldEnabled,
+            excludedAppNames: excludedAppNames
+        ) {
+            return ring
+        }
         let content = try await SCShareableContent.excludingDesktopWindows(false, onScreenWindowsOnly: true)
         let display = hint.flatMap { h in content.displays.first { $0.frame.contains(h) } }
             ?? content.displays.first { CGDisplayIsMain($0.displayID) != 0 }

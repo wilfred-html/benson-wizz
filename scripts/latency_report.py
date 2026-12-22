@@ -3,7 +3,9 @@
 
 Reads ~/Library/Logs/Benson/stage-timings.jsonl (one line per voice or typed turn) and
 ~/Library/Logs/Benson/llm-requests.jsonl (one line per model request) and prints medians,
-per-model request timings, prompt-cache share and the tool-call validity rate.
+per-model request timings, prompt-cache share, the tool-call validity rate, the waits after
+steps (smart waiting against the fixed pauses), how soon a question's answer starts to show, and how
+many model round trips each command took.
 
 Usage:
     python3 scripts/latency_report.py            # everything in the logs
@@ -78,9 +80,68 @@ def stage_report(turns):
         ("first streamed event", "firstEventMs"),
         ("first token", "firstTokenMs"),
         ("first action", "firstActionMs"),
+        ("first word shown", "firstWordMs"),
         ("done", "doneMs"),
     ]:
         row(label, [t.get(key) for t in turns])
+    print()
+
+
+def answer_report(turns):
+    """Questions answered from knowledge (no screenshot, lowest effort): time to the first visible word."""
+    answers = [t for t in turns if t.get("answer")]
+    others = [t for t in turns if not t.get("answer") and t.get("firstWordMs") is not None]
+    if not answers and not others:
+        return
+    print(f"Answers (stage-timings.jsonl): {len(answers)} questions answered from knowledge, ms after the end of speech")
+    row("first word shown", [t.get("firstWordMs") for t in answers])
+    row("first token", [t.get("firstTokenMs") for t in answers])
+    row("done", [t.get("doneMs") for t in answers])
+    # The time from the model's first token to the first word on screen is Benson's own share.
+    row("first token to first word", [
+        t["firstWordMs"] - t["firstTokenMs"] for t in answers
+        if t.get("firstWordMs") is not None and t.get("firstTokenMs") is not None
+    ])
+    if others:
+        row("other replies, first word", [t.get("firstWordMs") for t in others])
+    print()
+
+
+def round_trip_report(turns):
+    """Model round trips per command, from the per-turn request count."""
+    counted = [t for t in turns if t.get("modelRequests") is not None]
+    if not counted:
+        return
+    print(f"Model round trips per command (stage-timings.jsonl): {len(counted)} commands")
+    row("all commands", [t["modelRequests"] for t in counted], fmt=lambda v: str(int(v)))
+    answers = [t for t in counted if t.get("answer")]
+    if answers:
+        row("questions answered", [t["modelRequests"] for t in answers], fmt=lambda v: str(int(v)))
+    spread = defaultdict(int)
+    for t in counted:
+        spread[t["modelRequests"]] += 1
+    print("  spread                       " + ", ".join(f"{k}: {v}" for k, v in sorted(spread.items())))
+    print()
+
+
+def wait_report(turns):
+    waits = [w for t in turns for w in (t.get("waits") or [])]
+    if not waits:
+        return
+    print(f"Waits after steps (stage-timings.jsonl): {len(waits)}, ms")
+    groups = defaultdict(list)
+    for w in waits:
+        groups[(w.get("phase", "?"), w.get("how", "?"))].append(w)
+    for (phase, how), ws in sorted(groups.items()):
+        label = f"{phase}, {'smart waiting' if how == 'settle' else 'fixed or old wait'}"
+        row(label, [w.get("ms") for w in ws])
+    settled = [w for w in waits if w.get("how") == "settle"]
+    if settled:
+        outcomes = defaultdict(int)
+        for w in settled:
+            outcomes[w.get("outcome") or "?"] += 1
+        print("  smart waiting outcomes       " + ", ".join(f"{k} {v}" for k, v in sorted(outcomes.items())))
+        row("first change after the step", [w.get("firstChangeMs") for w in settled])
     print()
 
 
@@ -121,9 +182,11 @@ def request_report(reqs):
             print(f"  prompt cache                 {100 * cached / (new_in + cached):.0f}% of input tokens read from cache"
                   f" ({cached:,} cached, {new_in:,} new, {written:,} written)")
         skipped = sum(1 for p in perception if p.get("screenshotSkipped"))
+        answered = sum(1 for p in perception if p.get("screenshotSkipped") == "a question answered from knowledge")
         dropped = sum(p.get("droppedHistoryImages") or 0 for p in perception)
         if skipped or dropped:
-            print(f"  screenshots not sent         {skipped} navigation turns, {dropped} earlier-command screenshots dropped")
+            print(f"  screenshots not sent         {skipped} turns ({answered} answers from knowledge),"
+                  f" {dropped} earlier-command screenshots dropped")
 
         outcomes = defaultdict(int)
         for r in rs:
@@ -153,6 +216,9 @@ def main():
         return
     if turns:
         stage_report(turns)
+        answer_report(turns)
+        round_trip_report(turns)
+        wait_report(turns)
     if reqs:
         request_report(reqs)
 

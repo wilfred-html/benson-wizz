@@ -329,7 +329,7 @@ public struct MenuBarPanelView: View {
                 icon: PanelIcon(symbol: "play.fill", tone: .neutral),
                 title: "Try Demo",
                 isEnabled: setup.canTryDemo,
-                help: "Preview the orb, drawings and reply card offline. No key or permissions needed.",
+                help: "Preview the bar, drawings and reply card offline. No key or permissions needed.",
                 accessibilityHint: "Plays a short offline preview"
             ) { perform(.tryDemo) }
         }
@@ -906,7 +906,7 @@ private struct PanelEffortRow: View {
         .frame(maxWidth: .infinity, alignment: .leading)
         .background(PanelHighlight(isHighlighted: keyboard.highlighted == .effort))
         .padding(.horizontal, PanelMetrics.highlightInset)
-        .help("How hard the model thinks before acting. You can also say it. The exact level is in Settings > Model & Keys.")
+        .help("How hard the model thinks before acting. You can also say it, for example \u{201C}thorough effort\u{201D}.")
     }
 }
 

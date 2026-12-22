@@ -1,12 +1,14 @@
 import SwiftUI
 
-/// What Benson can see, when it asks first, and how it drives apps.
+/// What Benson can see, when it asks first, and how it drives apps. Privacy Shield is always on: the Hidden
+/// apps and sites list is the control people need, and bank and password manager sites are always hidden.
 struct PrivacySettingsPage: View {
     @ObservedObject var appState: AppState
     @EnvironmentObject private var navigator: SettingsNavigator
+    @ObservedObject private var alwaysAllowed = SafetyGate.shared.alwaysAllowed
 
     private enum Field: Hashable {
-        case newBlockedApp, cdpPort
+        case newBlockedApp
     }
 
     @FocusState private var focusedField: Field?
@@ -26,50 +28,58 @@ struct PrivacySettingsPage: View {
 
     // MARK: - Privacy
 
+    private var hiddenListDetail: String {
+        var text = "Left out of every screenshot, and Benson never acts in them. A site counts in any browser tab. Bank and password manager sites are always hidden."
+        if appState.lastRedactionCount > 0 {
+            text += " Last screenshot: \(appState.lastRedactionCount) item(s) masked."
+        }
+        return text
+    }
+
     private var privacySection: some View {
         Section {
-            SettingsToggle(
-                title: "Privacy shield",
-                detail: "Hides the apps you choose and masks keys, cards and passwords on this Mac before a screenshot is sent"
-                    + (appState.lastRedactionCount > 0 ? ". Last screenshot: \(appState.lastRedactionCount) item(s) masked." : "."),
-                isOn: $appState.enablePrivacyShield,
-                entry: SettingsIndex.privacyShield
-            )
-
-            if appState.enablePrivacyShield {
-                VStack(alignment: .leading, spacing: 8) {
-                    SettingLabel(title: "Hidden apps", detail: "Left out of every screenshot while the shield is on.")
-                    hiddenAppChips
-                    HStack(spacing: 8) {
-                        TextField("App to hide", text: $newBlockedAppInput, prompt: Text("Hide another app (for example Banking or WhatsApp)"))
-                            .textFieldStyle(.roundedBorder)
-                            .labelsHidden()
-                            .multilineTextAlignment(.leading)
-                            .focused($focusedField, equals: .newBlockedApp)
-                            .onSubmit(addBlockedApp)
-                            .accessibilityLabel("App to hide")
-                        Button("Hide", action: addBlockedApp)
-                            .disabled(newBlockedAppInput.trimmingCharacters(in: .whitespaces).isEmpty)
-                    }
+            VStack(alignment: .leading, spacing: 8) {
+                SettingLabel(title: "Hidden apps and sites", detail: hiddenListDetail)
+                hiddenAppChips
+                HStack(spacing: 8) {
+                    TextField("App or site to hide", text: $newBlockedAppInput, prompt: Text("Hide another app or site (for example WhatsApp or mybank.com)"))
+                        .textFieldStyle(.roundedBorder)
+                        .labelsHidden()
+                        .multilineTextAlignment(.leading)
+                        .focused($focusedField, equals: .newBlockedApp)
+                        .onSubmit(addBlockedApp)
+                        .accessibilityLabel("App or site to hide")
+                    Button("Hide", action: addBlockedApp)
+                        .disabled(newBlockedAppInput.trimmingCharacters(in: .whitespaces).isEmpty)
                 }
-                .settingAnchor(SettingsIndex.hiddenApps)
             }
+            .settingAnchor(SettingsIndex.hiddenApps)
 
             SettingsToggle(
                 title: "Hide Benson when sharing your screen",
-                detail: "Keeps the orb, top bar and drawings out of Zoom, Meet and Discord shares.",
+                detail: "Keeps the top bar and drawings out of Zoom, Meet and Discord shares.",
                 isOn: $appState.stealthOnScreenShare,
                 entry: SettingsIndex.stealthOnScreenShare
             )
         } header: {
             Text("Privacy")
+        } footer: {
+            Text("Keys, card numbers and password fields are masked on this Mac before a screenshot is sent.")
+                .foregroundStyle(.secondary)
         }
     }
 
     private var hiddenAppChips: some View {
         FlowLayout(spacing: 6) {
             ForEach(appState.excludedAppNamesList(), id: \.self) { app in
+                let isSite = SensitiveSites.siteHost(fromEntry: app) != nil
                 HStack(spacing: 4) {
+                    if isSite {
+                        Image(systemName: "globe")
+                            .font(.system(size: 10, weight: .medium))
+                            .foregroundStyle(.secondary)
+                            .accessibilityHidden(true)
+                    }
                     Text(app)
                         .font(.system(size: 11.5, weight: .medium))
                     Button {
@@ -105,31 +115,24 @@ struct PrivacySettingsPage: View {
     // MARK: - Safety
 
     private var safetySection: some View {
-        Section("Safety") {
+        Section {
             SettingsToggle(
                 title: "Confirm before risky actions",
-                detail: "Asks you to confirm (click or say \u{201C}confirm\u{201D}) before deleting, sending or running commands. Requests that follow web or message content always ask.",
+                detail: "Asks you to allow it (click or say \u{201C}allow\u{201D}) before deleting, sending or running commands.",
                 isOn: $appState.requireVoiceConfirmation,
                 entry: SettingsIndex.confirmRiskyActions
             )
-            SettingsToggle(
-                title: "Countdown before sending messages",
-                detail: "Shows the message and where it is going, then sends after 3 seconds unless you cancel.",
-                isOn: $appState.confirmSends,
-                entry: SettingsIndex.countdownBeforeSending
-            )
-            SettingsToggle(
-                title: "Countdown before unrequested links",
-                detail: "After reading web or message content, links to sites you did not name wait 3 seconds.",
-                isOn: $appState.guardUnrequestedLinks,
-                entry: SettingsIndex.countdownBeforeLinks
-            )
-            SettingsToggle(
-                title: "Terminal and AppleScript commands",
-                detail: "Lets Benson run shell and AppleScript steps. Each one still asks first.",
-                isOn: $appState.allowShellCommands,
-                entry: SettingsIndex.terminalCommands
-            )
+            ForEach(alwaysAllowed.items) { item in
+                SettingsRow(title: item.title, detail: "Always allowed") {
+                    Button("Remove") { alwaysAllowed.remove(id: item.id) }
+                        .accessibilityLabel("Stop always allowing \(item.title)")
+                }
+            }
+        } header: {
+            Text("Safety")
+        } footer: {
+            Text("After reading web or message content, Benson always asks first, also before opening a site you did not name.")
+                .foregroundStyle(.secondary)
         }
     }
 
@@ -138,10 +141,10 @@ struct PrivacySettingsPage: View {
     private var automationSection: some View {
         Section("Automation") {
             SettingsToggle(
-                title: "Instant app and tab shortcuts",
-                detail: "Switches apps and reuses browser tabs quickly with Benson's own scripts.",
-                isOn: $appState.enableShellAndAppleScript,
-                entry: SettingsIndex.instantShortcuts
+                title: "Terminal and AppleScript commands",
+                detail: "Lets Benson run shell and AppleScript steps. Each one still asks first. Benson's own app and tab shortcuts work either way.",
+                isOn: $appState.allowShellCommands,
+                entry: SettingsIndex.terminalCommands
             )
             SettingsToggle(
                 title: "Background mode",
@@ -149,23 +152,12 @@ struct PrivacySettingsPage: View {
                 isOn: $appState.backgroundModeEnabled,
                 entry: SettingsIndex.backgroundMode
             )
-            SettingsToggleWithAccessory(
+            SettingsToggle(
                 title: "Background browser control (CDP)",
-                detail: "Optional. Reads pages and opens links through the debug port of Brave, Chrome or Arc. Clicks and typing still use the front window.",
+                detail: "Optional. Reads pages and opens links through the debugging port of Brave, Chrome or Arc, found on its own (port \(appState.cdpPort) now). Clicks and typing still use the front window.",
                 isOn: $appState.enableBrowserCDP,
                 entry: SettingsIndex.browserCDP
-            ) {
-                if appState.enableBrowserCDP {
-                    TextField("Debugging port", value: $appState.cdpPort, format: .number, prompt: Text("9222"))
-                        .textFieldStyle(.roundedBorder)
-                        .labelsHidden()
-                        .multilineTextAlignment(.leading)
-                        .frame(width: 64)
-                        .focused($focusedField, equals: .cdpPort)
-                        .help("Local debugging port (default 9222)")
-                        .accessibilityLabel("Debugging port")
-                }
-            }
+            )
         }
     }
 }

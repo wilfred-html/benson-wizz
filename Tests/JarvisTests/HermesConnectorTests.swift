@@ -134,16 +134,14 @@ final class HermesConnectorTests: XCTestCase {
         XCTAssertNil(try status(#"{"status": "running", "pending_controls": []}"#).approval)
     }
 
-    func testLongCommandsSayWhatTheCardLeavesOut() {
-        XCTAssertEqual(HermesRunManager.approvalPreview("ls -la"), "ls -la")
-        let long = "start" + String(repeating: "x", count: 1_000) + "end"
-        let preview = HermesRunManager.approvalPreview(long)
-        XCTAssertTrue(preview.hasPrefix("start"))
-        XCTAssertTrue(preview.hasSuffix("end"))
-        XCTAssertTrue(preview.contains("characters not shown"))
-        XCTAssertLessThan(preview.count, 400)
-        XCTAssertEqual(StatusPillController.confirmPreviewLines("ls -la"), 2)
-        XCTAssertGreaterThanOrEqual(StatusPillController.confirmPreviewLines(preview) * 40, preview.count)
+    func testApprovalCardIsAboutTheServerAndShowsTheWholeCommand() {
+        let command = "rm -rf /srv/" + String(repeating: "x", count: 1_000) + " end"
+        // Benson's own wording for "destructive" says "on your computer", which would be wrong here.
+        let copy = ConfirmCopy(summary: ConfirmCopy.serverCommand, reason: "destructive delete", preview: command)
+        XCTAssertEqual(copy.title, "Let Wiz run this on your server?")
+        XCTAssertEqual(copy.message, "destructive delete")
+        XCTAssertEqual(copy.detail, command)
+        XCTAssertTrue(copy.detailIsCode)
     }
 
     /// Hermes reads a bare "1m" as every minute. The job must run once.

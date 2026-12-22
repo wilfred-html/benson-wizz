@@ -1,6 +1,30 @@
 import Foundation
 import os
 
+/// One wait after a step (smart waiting or a fixed pause), so the two can be compared from the log.
+public struct StepWaitTiming: Codable, Equatable, Sendable {
+    public var op: String
+    /// "settle" (smart waiting) or "fixed" (a fixed pause, or the older screen-settle wait).
+    public var how: String
+    /// "step" (right after a step, before the next one), "screenshot" (before the next look) or "page"
+    /// (a page or app opening).
+    public var phase: String
+    public var ms: Int
+    /// Smart waiting only: settled, nothing changed, capped or no signal.
+    public var outcome: String?
+    /// Smart waiting only: first change after the action, in ms after it.
+    public var firstChangeMs: Int?
+
+    public init(op: String, how: String, phase: String, ms: Int, outcome: String? = nil, firstChangeMs: Int? = nil) {
+        self.op = op
+        self.how = how
+        self.phase = phase
+        self.ms = ms
+        self.outcome = outcome
+        self.firstChangeMs = firstChangeMs
+    }
+}
+
 /// One voice or typed turn, timed stage by stage. Every stage is milliseconds after the moment
 /// the user stopped speaking (or pressed Return for a typed command).
 public struct VoiceTurnTiming: Codable, Equatable, Sendable {
@@ -27,8 +51,20 @@ public struct VoiceTurnTiming: Codable, Equatable, Sendable {
     public var firstTokenMs: Int?
     /// First action started executing.
     public var firstActionMs: Int?
+    /// The reply card first showed the answer's text (its first word, or the whole reply when not streamed).
+    public var firstWordMs: Int?
+    /// The command was a question answered from knowledge (`QuickAnswerPolicy`): no screenshot, lowest effort.
+    public var answer: Bool?
+    /// Model round trips the command took (each planning request whose answer was used).
+    public var modelRequests: Int?
     /// Task finished.
     public var doneMs: Int?
+    /// Split perception stage durations (ms): AX tree walk, ScreenCaptureKit capture, Vision OCR redaction.
+    public var axMs: Int?
+    public var scCaptureMs: Int?
+    public var ocrRedactMs: Int?
+    /// Waits after steps during the turn, in order (at most `StageTimingRecorder.maxWaits`).
+    public var waits: [StepWaitTiming]?
 }
 
 /// Records per-stage timestamps for each turn (speech end, commit, STT done, first token, first
@@ -41,10 +77,11 @@ public final class StageTimingRecorder: @unchecked Sendable {
     )
 
     public enum Stage: String, Sendable {
-        case commit, sttDone, dispatch, firstToken, firstAction, done
+        case commit, sttDone, dispatch, firstToken, firstAction, firstWord, done
     }
 
     public static let maxHistory = 50
+    public static let maxWaits = 64
     private static let maxPersistedLines = 200
 
     private struct State {
@@ -97,6 +134,7 @@ public final class StageTimingRecorder: @unchecked Sendable {
             case .dispatch: if turn.dispatchMs == nil { turn.dispatchMs = ms }
             case .firstToken: if turn.dispatchMs != nil, turn.firstTokenMs == nil { turn.firstTokenMs = ms }
             case .firstAction: if turn.dispatchMs != nil, turn.firstActionMs == nil { turn.firstActionMs = ms }
+            case .firstWord: if turn.dispatchMs != nil, turn.firstWordMs == nil { turn.firstWordMs = ms }
             case .done: if turn.dispatchMs != nil, turn.doneMs == nil { turn.doneMs = ms }
             }
             if let backend, turn.sttBackend == nil { turn.sttBackend = backend }
@@ -118,13 +156,43 @@ public final class StageTimingRecorder: @unchecked Sendable {
     public func noteModelRequest(_ rec: LLMRequestRecord) {
         guard rec.startUptime > 0 else { return }
         state.withLock { st in
-            guard var turn = st.active, turn.requestSentMs == nil else { return }
-            func offset(_ ms: Int?) -> Int? {
-                guard let ms else { return nil }
-                return Int(((rec.startUptime + Double(ms) / 1000.0 - st.activeStart) * 1000.0).rounded())
+            guard var turn = st.active else { return }
+            turn.modelRequests = (turn.modelRequests ?? 0) + 1
+            if turn.requestSentMs == nil {
+                func offset(_ ms: Int?) -> Int? {
+                    guard let ms else { return nil }
+                    return Int(((rec.startUptime + Double(ms) / 1000.0 - st.activeStart) * 1000.0).rounded())
+                }
+                turn.requestSentMs = offset(rec.sentMs)
+                turn.firstEventMs = offset(rec.firstEventMs)
             }
-            turn.requestSentMs = offset(rec.sentMs)
-            turn.firstEventMs = offset(rec.firstEventMs)
+            // Split perception stages (accessibility walk, capture, OCR redaction) from the first request that has them.
+            if let p = rec.perception {
+                if turn.axMs == nil { turn.axMs = p.axMs }
+                if turn.scCaptureMs == nil { turn.scCaptureMs = p.scCaptureMs }
+                if turn.ocrRedactMs == nil { turn.ocrRedactMs = p.ocrRedactMs }
+            }
+            st.active = turn
+        }
+    }
+
+    /// Marks the active turn as a question answered from knowledge.
+    public func noteAnswerTurn() {
+        state.withLock { st in
+            guard var turn = st.active else { return }
+            turn.answer = true
+            st.active = turn
+        }
+    }
+
+    /// Adds one wait after a step to the active turn (ignored when no turn is being timed).
+    public func noteWait(_ wait: StepWaitTiming) {
+        state.withLock { st in
+            guard var turn = st.active else { return }
+            var list = turn.waits ?? []
+            guard list.count < Self.maxWaits else { return }
+            list.append(wait)
+            turn.waits = list
             st.active = turn
         }
     }
@@ -190,7 +258,11 @@ public final class StageTimingRecorder: @unchecked Sendable {
         if let byte = t.firstEventMs { parts.append("first event \(format(max(0, byte)))") }
         if let first = t.firstTokenMs { parts.append("first token \(format(first))") }
         if let action = t.firstActionMs { parts.append("first action \(format(action))") }
+        if let word = t.firstWordMs { parts.append("first word \(format(word))") }
         parts.append("done \(format(t.doneMs))")
+        if let waits = t.waits, !waits.isEmpty {
+            parts.append("waits \(format(waits.reduce(0) { $0 + $1.ms })) over \(waits.count)")
+        }
         return "\(t.source) \(t.wordCount)w: " + parts.joined(separator: ", ")
     }
 
@@ -203,6 +275,7 @@ public final class StageTimingRecorder: @unchecked Sendable {
             case .dispatch: return t.dispatchMs
             case .firstToken: return t.firstTokenMs
             case .firstAction: return t.firstActionMs
+            case .firstWord: return t.firstWordMs
             case .done: return t.doneMs
             }
         }.sorted()

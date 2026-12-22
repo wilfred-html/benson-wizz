@@ -34,6 +34,14 @@ public enum LocalClickModelInfo {
         sha256: "2fcbe4b22db0732dbf5dd7216a1c952835a5d5f13aab9ee3b4bcddc83310c6df",
         size: 291_594_400
     )
+    /// The projector without its audio parts, made on the Mac from `projector` (see `VisionProjectorStrip`)
+    /// and the only projector llama-server loads. Same answers, about 0.7 GB less wired memory.
+    public static let visionProjector = File(
+        name: "Swooplet-Omni-2B.mmproj-Q4_K_M.vision.gguf",
+        sha256: "4e3e7e516b8fc518eb333c3d49dfdf8bb89abdcfcd3ffd50834c0c7bfcbd3ca4",
+        size: 119_188_512
+    )
+    /// The files downloaded from Hugging Face.
     public static var files: [File] { [weights, projector] }
     public static var totalBytes: Int64 { files.reduce(0) { $0 + $1.size } }
 

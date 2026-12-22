@@ -52,7 +52,7 @@ public sealed class WindowsAuditFixesTests
             Is.EqualTo("Noted"));
         Assert.That(
             OrchestratorHelpers.ResolveStatusTitle(JarvisPhase.Confirming, raw, false, null, false),
-            Is.EqualTo("Confirm action"));
+            Is.EqualTo("Waiting for you"));
         Assert.That(
             OrchestratorHelpers.ResolveStatusTitle(JarvisPhase.Error, raw, false, null, false),
             Is.EqualTo("Error"));

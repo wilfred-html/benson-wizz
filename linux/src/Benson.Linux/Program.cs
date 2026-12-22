@@ -2,6 +2,7 @@ using System.Runtime.InteropServices;
 using Avalonia;
 using Benson.Core;
 using Benson.Core.Audio;
+using Benson.Core.Browser;
 using Benson.Core.Headless;
 using Benson.Core.MCP;
 using Benson.Core.Models;
@@ -122,6 +123,8 @@ public static class Program
         var keyring = new SecretServiceStore();
         var secrets = new LinuxSecretStore(keyring);
         var state = new AppState(secrets, earlybirdAvailable: EarlybirdLocalStt.IsAvailableOnDisk());
+        // The browser's debugging port is read from the browser (its DevToolsActivePort file), else 9222.
+        state.CdpPortProvider = CdpPortDiscovery.Port;
         if (firstRun) LinuxDefaults.ApplyFirstRun(state);
 
         LinuxPlatform platform;
@@ -193,6 +196,8 @@ public static class Program
             .WaitAsync(TimeSpan.FromMinutes(3)).GetAwaiter().GetResult();
         using var keyring = new SecretServiceStore();
         var secrets = new LinuxSecretStore(keyring);
+        // Sensitive sites: the front browser tab is checked before each tool call (see JarvisMcpServer).
+        Benson.Core.Security.SensitiveSiteGuard.Shared.Configure(() => platform.Accessibility.GetFrontmostApp(), platform.Accessibility.ReadFrontTabAddress);
         var server = new JarvisMcpServer(platform.Accessibility, platform.Input, platform.Vision, platform.Tools, secrets);
         try
         {
@@ -287,7 +292,6 @@ internal static class LinuxDefaults
         // Alt + Esc switches windows in GNOME; Esc twice still stops Benson everywhere on X11.
         if (state.AbortHotkey == AbortHotkey.AltEsc) state.AbortHotkey = AbortHotkey.CtrlEsc;
         state.ExcludedPrivacyApps = MergeExcluded(state.ExcludedPrivacyApps, ExtraExcludedApps);
-        if (state.SttMode == STTProviderMode.WindowsLocal && EarlybirdLocalStt.IsAvailableOnDisk()) state.SttMode = STTProviderMode.Earlybird;
     }
 
     public static string MergeExcluded(string current, string extra)

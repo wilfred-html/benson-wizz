@@ -1,9 +1,9 @@
 import AppKit
 import Foundation
 
-/// Three plainly named effort levels for the main Settings view. The exact five-level setting
-/// stays available under Advanced; on the recommended provider "Lowest" and "Low" are the same
-/// thing, which made the old five-way picker confusing.
+/// The three effort levels, the only thinking control (Settings, the menu bar panel and the voice command).
+/// They are stored as Lowest, Medium and High; Low and Max fold into Fast and Thorough. Thorough also hands
+/// hard or stuck turns to the deep model, and every level thinks harder for one step when a step stalls.
 public enum SimpleEffortLevel: String, CaseIterable, Identifiable, Sendable {
     case fast
     case balanced
@@ -23,7 +23,7 @@ public enum SimpleEffortLevel: String, CaseIterable, Identifiable, Sendable {
         switch self {
         case .fast: return "Acts right away. Best for everyday commands."
         case .balanced: return "Thinks a little before acting. Better for longer tasks."
-        case .thorough: return "Thinks carefully before acting. Slower and costs more."
+        case .thorough: return "Thinks carefully and hands hard steps to a stronger model. Slower and costs more."
         }
     }
 
@@ -36,7 +36,7 @@ public enum SimpleEffortLevel: String, CaseIterable, Identifiable, Sendable {
         }
     }
 
-    /// The level that best describes an exact effort setting (including ones only reachable in Advanced).
+    /// The level an exact effort belongs to (an old saved Low is Fast, Max is Thorough).
     public init(effort: ReasoningEffortLevel) {
         switch effort {
         case .lowest, .low: self = .fast
@@ -318,40 +318,41 @@ public enum DiagnosticsReport {
         let settings: [(String, String)] = [
             ("provider", state.providerChoice.rawValue),
             ("provider setup", providerSetup),
-            ("effort", state.reasoningEffort.rawValue),
+            ("effort", SimpleEffortLevel(effort: state.reasoningEffort).rawValue),
             ("wake phrase words", "\(state.wakeWord.split(separator: " ").count)"),
             ("listening", onOff(state.isWakeListeningEnabled)),
-            ("stt mode", state.sttMode.rawValue),
+            ("speech", "\(state.sttMode.rawValue), \(SpeechLanguagePlan.current.summary)"),
             ("voice reply", state.voiceReplyChoice.rawValue),
             ("voice reply engine", String(describing: DarianTTSPlayer.resolvedEngine(for: state.voiceReplyChoice))),
-            ("barge-in", onOff(state.enableTTSBargeIn)),
-            ("silero vad", onOff(state.useSileroVAD)),
-            ("smart turn", onOff(state.useSmartTurn)),
+            ("smart turn", state.isSmartTurnLoaded ? "on (loaded)" : "on"),
             ("voice id", onOff(state.useSpeakerVerification)),
             ("echo cancellation", onOff(state.useSpeechEnhancement)),
-            ("local addressee filter", onOff(state.useLocalAddresseeFilter)),
-            ("wake word during media", onOff(state.requireWakeWordDuringMedia)),
-            ("microphone", state.preferredInputDeviceUID.isEmpty ? "system default" : "pinned"),
-            ("prefer built-in mic with bluetooth", onOff(state.preferBuiltInMicWithBluetooth)),
-            ("pause when locked", onOff(state.pauseListeningWhenLocked)),
+            ("microphone", state.preferredInputDeviceUID.isEmpty ? "system default (built-in with Bluetooth headsets)" : "pinned"),
             ("push to talk", state.pushToTalkTrigger.rawValue),
             ("abort hotkey", state.abortHotkey.rawValue),
             ("command bar hotkey", state.notchBarHotkey.rawValue),
             ("top bar", state.topBarPositions.diagnosticsSummary),
-            ("privacy shield", onOff(state.enablePrivacyShield)),
+            ("hidden apps and sites", "\(state.excludedAppNamesList().count), \(SensitiveSites.userSites(from: state.excludedAppNamesList()).count) sites"),
+            ("browser hidden for its site", SensitiveSiteGuard.shared.hiddenBrowsers.isEmpty ? "no" : "yes"),
             ("confirm risky actions", onOff(state.requireVoiceConfirmation)),
+            ("terminal commands", onOff(state.allowShellCommands)),
             ("background mode", onOff(state.backgroundModeEnabled)),
             ("cdp", onOff(state.enableBrowserCDP)),
+            ("browser extension", BrowserBridge.shared.readyConnections().isEmpty
+                ? "not connected"
+                : "connected" + (BrowserPageAgent.shared.lastReadSummary.map { ", last page \($0)" } ?? "")),
             ("chimes", onOff(state.enableChimes)),
             ("local click model", onOff(state.useLocalClickModel)),
             ("locale packs", lexicon.activeLanguages.isEmpty ? "none" : lexicon.activeLanguages.joined(separator: ",")),
+            ("transcription", state.transcriptionMode.rawValue
+                + (state.transcriptionMode.sendsAudio ? " via \(state.cloudTranscriptionProvider?.label ?? "no key, on this Mac")" : "")),
             ("power", VoicePowerPolicy.current.summary)
         ]
         let models: [(String, String)] = [
             ("earlybird", state.isEarlybirdAvailable ? "bundled" : "missing"),
             ("parakeet", "\(state.parakeetModelChoice.rawValue) \(state.isParakeetInstalled ? "installed" : "not installed")\(state.isParakeetLoadedInRAM ? ", loaded" : "")"),
             ("silero vad", state.isSileroVADInstalled ? "installed" : "not installed"),
-            ("smart turn", state.isSmartTurnInstalled ? "installed" : "not installed"),
+            ("smart turn", SmartTurnController.isModelAvailable() ? "bundled" : "missing from this build"),
             ("voice id", "\(state.isSpeakerModelInstalled ? "installed" : "not installed")\(state.isSpeakerEnrolled ? ", enrolled" : "")"),
             ("echo cancellation", state.isEnhancerModelInstalled ? "installed" : "not installed"),
             ("local click model", LocalClickModelFiles.installedPaths() != nil ? "installed" : "not installed"),

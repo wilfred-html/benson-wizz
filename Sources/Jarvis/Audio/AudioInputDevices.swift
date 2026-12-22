@@ -1,5 +1,6 @@
 import CoreAudio
 import Foundation
+import IOKit
 import os
 
 /// One audio input device, reduced to what the input picker needs.
@@ -24,10 +25,11 @@ public struct AudioInputDeviceInfo: Equatable, Identifiable, Sendable {
 
 /// Input-device discovery and the "which mic should Benson listen on" decision.
 ///
-/// By default Benson follows the macOS default input. Two opt-in overrides exist: a specific
-/// device picked in Settings, and "prefer the built-in mic while Bluetooth headphones are the
-/// output". The second one matters because an always-open mic on AirPods forces them into the
-/// hands-free (call-quality) profile for as long as Benson listens.
+/// A device picked in Settings always wins. Otherwise Benson follows the macOS default input, with one
+/// automatic exception: when that input is a Bluetooth headset (AirPods and the like) and the Mac has a
+/// usable built-in mic, Benson listens on the built-in mic instead, because an always-open mic on
+/// AirPods switches them to the muffled hands-free (call) profile for as long as Benson listens. With no
+/// built-in mic (Mac mini, Mac Studio) or the lid closed, the Bluetooth mic is used as before.
 public enum AudioInputDevices {
 
     /// What the capture engine should do about its input device.
@@ -42,22 +44,19 @@ public enum AudioInputDevices {
     public static func resolve(
         devices: [AudioInputDeviceInfo],
         preferredUID: String,
-        preferBuiltInWithBluetooth: Bool,
-        outputIsBluetooth: Bool,
-        defaultInputUID: String?
+        defaultInputUID: String?,
+        isLidClosed: Bool = false
     ) -> Resolution {
         let wanted = preferredUID.trimmingCharacters(in: .whitespacesAndNewlines)
         if !wanted.isEmpty, let match = devices.first(where: { $0.uid == wanted }) {
             return .use(match)
         }
-        // A picked device that is unplugged falls through to the rules below rather than failing.
-        if preferBuiltInWithBluetooth {
-            let defaultInput = devices.first(where: { $0.uid == defaultInputUID })
-            let inputIsBluetooth = defaultInput?.isBluetooth ?? false
-            if (outputIsBluetooth || inputIsBluetooth),
-               let builtIn = devices.first(where: { $0.isBuiltIn }) {
-                return .use(builtIn)
-            }
+        // A picked device that is unplugged falls through to the automatic rule rather than failing.
+        let defaultInput = devices.first(where: { $0.uid == defaultInputUID })
+        if defaultInput?.isBluetooth == true,
+           !isLidClosed,
+           let builtIn = devices.first(where: { $0.isBuiltIn }) {
+            return .use(builtIn)
         }
         return .followSystemDefault
     }
@@ -196,118 +195,30 @@ public enum AudioInputDevices {
         return transport == kAudioDeviceTransportTypeBluetooth || transport == kAudioDeviceTransportTypeBluetoothLE
     }
 
+    /// True when a MacBook's lid is closed (clamshell mode), which disconnects its built-in mic.
+    /// Read from the power-management registry entry, with no permission prompt; false on desktops.
+    public static func isLidClosed() -> Bool {
+        let service = IOServiceGetMatchingService(kIOMainPortDefault, IOServiceMatching("IOPMrootDomain"))
+        guard service != 0 else { return false }
+        defer { IOObjectRelease(service) }
+        guard let value = IORegistryEntryCreateCFProperty(service, "AppleClamshellState" as CFString, kCFAllocatorDefault, 0)?
+            .takeRetainedValue() else {
+            return false
+        }
+        return (value as? Bool) ?? false
+    }
+
     /// Resolves against the live hardware.
-    public static func resolveLive(preferredUID: String, preferBuiltInWithBluetooth: Bool) -> Resolution {
-        // The common case (no override configured) makes no Core Audio calls at all.
-        if preferredUID.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty && !preferBuiltInWithBluetooth {
-            return .followSystemDefault
-        }
+    public static func resolveLive(preferredUID: String) -> Resolution {
+        let devices = availableInputs()
+        let defaultUID = defaultInputUID()
+        // Only a Bluetooth default input needs the lid check.
+        let lidClosed = devices.first(where: { $0.uid == defaultUID })?.isBluetooth == true ? isLidClosed() : false
         return resolve(
-            devices: availableInputs(),
+            devices: devices,
             preferredUID: preferredUID,
-            preferBuiltInWithBluetooth: preferBuiltInWithBluetooth,
-            outputIsBluetooth: isDefaultOutputBluetooth(),
-            defaultInputUID: defaultInputUID()
+            defaultInputUID: defaultUID,
+            isLidClosed: lidClosed
         )
-    }
-}
-
-/// Whether some app is playing audio through the Mac's speakers right now, answered without any
-/// permission prompt. It reports "audio is playing", not how loud it is: measuring loudness needs
-/// the system-audio tap, which asks for audio-capture permission. It backs the opt-in
-/// "require the wake word while media plays" setting.
-public enum SystemMediaActivity {
-
-    private static let cache = OSAllocatedUnfairLock<(at: CFAbsoluteTime, value: Bool)>(initialState: (0, false))
-    /// 'vmvc': the output device's main volume as shown by the system volume slider.
-    private static let virtualMainVolumeSelector: AudioObjectPropertySelector = 0x766D_7663
-
-    /// Pure decision: media can leak into the mic only when something is playing, through
-    /// speakers (not headphones), with the volume up.
-    public static func isAudibleThroughSpeakers(
-        outputRunning: Bool,
-        outputIsHeadphones: Bool,
-        outputVolume: Float?,
-        outputMuted: Bool
-    ) -> Bool {
-        guard outputRunning, !outputIsHeadphones, !outputMuted else { return false }
-        if let outputVolume, outputVolume < 0.06 { return false }
-        return true
-    }
-
-    private static func uint32Property(
-        _ deviceID: AudioObjectID,
-        selector: AudioObjectPropertySelector,
-        scope: AudioObjectPropertyScope
-    ) -> UInt32? {
-        var address = AudioObjectPropertyAddress(
-            mSelector: selector,
-            mScope: scope,
-            mElement: kAudioObjectPropertyElementMain
-        )
-        guard AudioObjectHasProperty(deviceID, &address) else { return nil }
-        var value: UInt32 = 0
-        var size = UInt32(MemoryLayout<UInt32>.size)
-        guard AudioObjectGetPropertyData(deviceID, &address, 0, nil, &size, &value) == noErr else { return nil }
-        return value
-    }
-
-    private static func float32Property(
-        _ deviceID: AudioObjectID,
-        selector: AudioObjectPropertySelector,
-        scope: AudioObjectPropertyScope
-    ) -> Float? {
-        var address = AudioObjectPropertyAddress(
-            mSelector: selector,
-            mScope: scope,
-            mElement: kAudioObjectPropertyElementMain
-        )
-        guard AudioObjectHasProperty(deviceID, &address) else { return nil }
-        var value: Float32 = 0
-        var size = UInt32(MemoryLayout<Float32>.size)
-        guard AudioObjectGetPropertyData(deviceID, &address, 0, nil, &size, &value) == noErr else { return nil }
-        return value
-    }
-
-    /// Live answer, cached for one second so the transcript handler can ask on every tick.
-    public static func isLikelyPlayingThroughSpeakers(now: CFAbsoluteTime = CFAbsoluteTimeGetCurrent()) -> Bool {
-        let cached = cache.withLock { $0 }
-        if now - cached.at < 1.0 { return cached.value }
-
-        var deviceID = AudioObjectID(kAudioObjectUnknown)
-        var size = UInt32(MemoryLayout<AudioObjectID>.size)
-        var address = AudioObjectPropertyAddress(
-            mSelector: kAudioHardwarePropertyDefaultOutputDevice,
-            mScope: kAudioObjectPropertyScopeGlobal,
-            mElement: kAudioObjectPropertyElementMain
-        )
-        var value = false
-        if AudioObjectGetPropertyData(AudioObjectID(kAudioObjectSystemObject), &address, 0, nil, &size, &deviceID) == noErr,
-           deviceID != AudioObjectID(kAudioObjectUnknown) {
-            let running = (uint32Property(
-                deviceID,
-                selector: kAudioDevicePropertyDeviceIsRunningSomewhere,
-                scope: kAudioObjectPropertyScopeGlobal
-            ) ?? 0) != 0
-            let muted = (uint32Property(
-                deviceID,
-                selector: kAudioDevicePropertyMute,
-                scope: kAudioDevicePropertyScopeOutput
-            ) ?? 0) != 0
-            let volume = float32Property(
-                deviceID,
-                selector: virtualMainVolumeSelector,
-                scope: kAudioDevicePropertyScopeOutput
-            )
-            value = isAudibleThroughSpeakers(
-                outputRunning: running,
-                outputIsHeadphones: WakeAndSTTManager.isOutputHeadphonesOrBluetooth(),
-                outputVolume: volume,
-                outputMuted: muted
-            )
-        }
-        let resolved = value
-        cache.withLock { $0 = (now, resolved) }
-        return resolved
     }
 }

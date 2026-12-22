@@ -69,14 +69,17 @@ public enum AbortHotkey
     DoubleEscOnly
 }
 
+/// <summary>
+/// The speech engine in use. Not a setting: Benson picks it (see <c>AppState.SttMode</c>). Earlybird hears the
+/// wake phrase and the Parakeet voice pack transcribes commands; the system engine is used only when the
+/// Earlybird weights are missing.
+/// </summary>
 [JsonConverter(typeof(JsonStringEnumConverter))]
 public enum STTProviderMode
 {
     WindowsLocal,
     Earlybird,
-    Parakeet,
-    OpenAI,
-    Groq
+    Parakeet
 }
 
 [JsonConverter(typeof(JsonStringEnumConverter))]
@@ -103,6 +106,11 @@ public enum ModelTier
     Deep
 }
 
+/// <summary>
+/// Reasoning effort. Settings offer three levels, Fast, Balanced and Thorough (Lowest, Medium and High); Low and
+/// Max stay only so an old saved value or a spoken "max effort" still reads, and are folded into the nearest of
+/// the three (see <see cref="CoreEnumExtensions.Folded"/>).
+/// </summary>
 [JsonConverter(typeof(JsonStringEnumConverter))]
 public enum ReasoningEffortLevel
 {
@@ -144,7 +152,6 @@ public enum SecretAccount
     Custom,
     Jev,
     GeminiDecision,
-    Groq,
     OpenRouter
 }
 
@@ -235,13 +242,8 @@ public static class CoreEnumExtensions
         STTProviderMode.WindowsLocal => "Windows",
         STTProviderMode.Earlybird => "Earlybird",
         STTProviderMode.Parakeet => "Parakeet",
-        STTProviderMode.OpenAI => "OpenAI",
-        STTProviderMode.Groq => "Groq",
         _ => mode.ToString()
     };
-
-    public static bool IsCloud(this STTProviderMode mode) =>
-        mode is STTProviderMode.OpenAI or STTProviderMode.Groq;
 
     public static bool RequiresParakeet(this STTProviderMode mode) =>
         mode is STTProviderMode.Earlybird or STTProviderMode.Parakeet;
@@ -295,30 +297,35 @@ public static class CoreEnumExtensions
         _ => null
     };
 
-    public static string ShortLabel(this ReasoningEffortLevel level) => level switch
+    /// <summary>The three levels Settings offer, in order: Fast, Balanced, Thorough.</summary>
+    public static readonly ReasoningEffortLevel[] SettingLevels =
+        [ReasoningEffortLevel.Lowest, ReasoningEffortLevel.Medium, ReasoningEffortLevel.High];
+
+    /// <summary>
+    /// The level as one of the three Settings offer: Low (the same as Lowest) becomes Lowest, Max becomes High,
+    /// and an undefined value becomes Lowest.
+    /// </summary>
+    public static ReasoningEffortLevel Folded(this ReasoningEffortLevel level) => level switch
     {
-        ReasoningEffortLevel.Lowest => "Lowest",
-        ReasoningEffortLevel.Low => "Low",
-        ReasoningEffortLevel.Medium => "Med",
-        ReasoningEffortLevel.High => "High",
-        ReasoningEffortLevel.Max => "Max",
-        _ => level.ToString()
+        ReasoningEffortLevel.Medium => ReasoningEffortLevel.Medium,
+        ReasoningEffortLevel.High or ReasoningEffortLevel.Max => ReasoningEffortLevel.High,
+        _ => ReasoningEffortLevel.Lowest
     };
 
-    public static string DisplayName(this ReasoningEffortLevel level) => level switch
+    public static string ShortLabel(this ReasoningEffortLevel level) => level.DisplayName();
+
+    public static string DisplayName(this ReasoningEffortLevel level) => level.Folded() switch
     {
-        ReasoningEffortLevel.Lowest => "Lowest",
-        ReasoningEffortLevel.Low => "Low",
-        ReasoningEffortLevel.Medium => "Medium",
-        ReasoningEffortLevel.High => "High",
-        ReasoningEffortLevel.Max => "Max (Extra High)",
-        _ => level.ToString()
+        ReasoningEffortLevel.Medium => "Balanced",
+        ReasoningEffortLevel.High => "Thorough",
+        _ => "Fast"
     };
 
+    /// <summary>Moves up or down among Fast, Balanced and Thorough.</summary>
     public static ReasoningEffortLevel Stepped(this ReasoningEffortLevel level, int delta)
     {
-        var idx = Math.Clamp((int)level + delta, 0, (int)ReasoningEffortLevel.Max);
-        return (ReasoningEffortLevel)idx;
+        int idx = Array.IndexOf(SettingLevels, level.Folded());
+        return SettingLevels[Math.Clamp(idx + delta, 0, SettingLevels.Length - 1)];
     }
 
     public static string AnthropicValue(this ReasoningEffortLevel level, string modelId, ModelTier tier) => level switch
@@ -432,21 +439,6 @@ public static class CoreEnumExtensions
         SecretAccount.OpenRouter => "openrouter_api_key",
         SecretAccount.Jev => "jev_api_key",
         SecretAccount.GeminiDecision => "gemini_decision_api_key",
-        SecretAccount.Groq => "groq_api_key",
         _ => account.ToString().ToLowerInvariant()
-    };
-
-    public static string? CloudModelId(this STTProviderMode mode) => mode switch
-    {
-        STTProviderMode.OpenAI => "gpt-4o-mini-transcribe",
-        STTProviderMode.Groq => "whisper-large-v3-turbo",
-        _ => null
-    };
-
-    public static Uri? CloudEndpointUri(this STTProviderMode mode) => mode switch
-    {
-        STTProviderMode.OpenAI => new Uri("https://api.openai.com/v1/audio/transcriptions"),
-        STTProviderMode.Groq => new Uri("https://api.groq.com/openai/v1/audio/transcriptions"),
-        _ => null
     };
 }

@@ -14,8 +14,8 @@ public enum TurnReasoningPolicy {
     public static func rejectsForcedToolChoice(modelID: String) -> Bool {
         let m = modelID.lowercased()
         let families = [
-            "sonnet-5-5", "sonnet-5.5",
-            "opus-5-5", "opus-5.5",
+            "sonnet-5-5", "sonnet-5.5", "sonnet-5-6", "sonnet-5.6",
+            "opus-5-5", "opus-5.5", "opus-5-6", "opus-5.6",
             "fable-5-1", "fable-5.1", "fable-5-2", "fable-5.2",
             "mythos-5-1", "mythos-5.1", "mythos-5-2", "mythos-5.2"
         ]
@@ -27,8 +27,8 @@ public enum TurnReasoningPolicy {
         let m = modelID.lowercased()
         let families = [
             "haiku-5-5", "haiku-5.5",
-            "sonnet-5-5", "sonnet-5.5",
-            "opus-5-5", "opus-5.5",
+            "sonnet-5-5", "sonnet-5.5", "sonnet-5-6", "sonnet-5.6",
+            "opus-5-5", "opus-5.5", "opus-5-6", "opus-5.6",
             "fable-5-1", "fable-5.1", "fable-5-2", "fable-5.2",
             "mythos-5-1", "mythos-5.1", "mythos-5-2", "mythos-5.2"
         ]
@@ -94,9 +94,46 @@ public enum TurnReasoningPolicy {
     }
 
     /// A reply with no tool call can be a real final answer or a preamble the model forgot to follow with a call.
-    /// Mid-task it gets one nudge to call the tool before it is accepted as the final reply.
-    public static func shouldNudgeForToolCall(repliedWithoutTool: Bool, turn: Int, nudgesSoFar: Int) -> Bool {
-        repliedWithoutTool && turn >= 2 && nudgesSoFar < 1
+    /// Mid-task — or on Turn 1 when the user gave an imperative action command rather than pure Q&A —
+    /// it gets one nudge to call `execute_batch` before plain text is accepted as the final reply.
+    public static func shouldNudgeForToolCall(
+        repliedWithoutTool: Bool,
+        turn: Int,
+        nudgesSoFar: Int,
+        isActionCommand: Bool = false
+    ) -> Bool {
+        guard repliedWithoutTool, nudgesSoFar < 1 else { return false }
+        if turn >= 2 { return true }
+        return turn == 1 && isActionCommand
+    }
+
+    /// True when the user's command asks Benson to perform a UI/OS/browser/file action (as opposed to pure Q&A).
+    public static func looksLikeActionCommand(_ command: String) -> Bool {
+        let low = command
+            .replacingOccurrences(of: "\u{2019}", with: "'")
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+            .lowercased()
+        guard !low.isEmpty else { return false }
+        let pureQAPrefixes = [
+            "what is ", "what's ", "whats ", "what are ", "who is ", "who's ", "who won ",
+            "when is ", "when was ", "when did ", "where is ", "why is ", "why does ", "why did ",
+            "how many ", "how much ", "how old ", "how far ", "how does ", "explain ", "define ",
+            "tell me about ", "can you explain "
+        ]
+        if pureQAPrefixes.contains(where: { low.hasPrefix($0) }) && !low.contains(" and ") && !low.contains(" then ") {
+            return false
+        }
+        let actionVerbs: [String] = [
+            "open ", "launch ", "go to ", "navigate ", "visit ", "click ", "press ", "tap ",
+            "type ", "write ", "draft ", "compose ", "send ", "reply ", "email ", "message ",
+            "close ", "quit ", "scroll ", "switch ", "focus ", "select ", "delete ", "remove ",
+            "create ", "make ", "add ", "move ", "rename ", "copy ", "paste ", "fill ", "submit ",
+            "search ", "find ", "play ", "pause ", "mute ", "unmute ", "turn on ", "turn off ",
+            "enable ", "disable ", "schedule ", "remind ", "circle ", "highlight ", "draw ", "box ",
+            "drag ", "upload ", "download ", "save ", "book ", "order ", "buy ", "run ", "execute "
+        ]
+        let padded = " \(low) "
+        return actionVerbs.contains { low.hasPrefix($0) || padded.contains(" \($0)") }
     }
 
     public static let toolCallNudge =

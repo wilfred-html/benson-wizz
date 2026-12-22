@@ -29,10 +29,14 @@ public final class SoundCuePlayer {
 
     private init() {}
 
+    /// Until when (uptime) the last chime plays, so the microphone's voice detection does not take it for the user.
+    public private(set) var playingUntilUptime: Double = 0
+
     public func play(_ cue: Cue) {
         guard AppState.shared.enableChimes else { return }
         setupIfNeeded()
         guard let buf = buffers[cue] else { return }
+        playingUntilUptime = ProcessInfo.processInfo.systemUptime + Double(buf.frameLength) / format.sampleRate
         idleStopTask?.cancel()
         if !engine.isRunning {
             try? engine.start()

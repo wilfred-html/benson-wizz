@@ -10,7 +10,7 @@
 </p>
 
 <p align="center">
-  <img src="docs/hud-states.png" width="560" alt="Benson Listening, Thinking, and Working status pills" />
+  <img src="docs/hud-states.png" width="560" alt="Benson's bar while listening, thinking, opening YouTube and waiting for you" />
 </p>
 
 > The Windows app. It lives in the `windows/` folder of [kenveroworks/benson](https://github.com/kenveroworks/benson), next to the Mac app, and ships in the same releases. Bug reports and PRs are welcome there.
@@ -18,15 +18,15 @@
 ## Features
 
 - **Fast & low cost (BYOK) with 3 main providers:**
-  - **Anthropic (Recommended):** Tuned for **Anthropic Claude Haiku 5.5** with prompt caching, adaptive reasoning effort, optional high-resolution screenshots (up to `2576px`), and opt-in Anthropic web search.
+  - **Anthropic (Recommended):** Tuned for **Anthropic Claude Haiku 5.5** with prompt caching, three effort levels (Fast, Balanced, Thorough), and opt-in Anthropic web search.
   - **OpenAI:** Supports the OpenAI Responses API (`gpt-6-luna`) plus optional OpenAI Terra routing for vision turns.
   - **OpenRouter:** First-class 3rd provider in Settings and Onboarding with a live, searchable catalog picker of vision + tool-calling models (defaulting to `anthropic/claude-haiku-5.5`), automatic routing of `anthropic/*` models through OpenRouter's native Anthropic Messages API, and secure key storage in Windows Credential Manager.
   - **Custom / Local (Advanced):** OpenAI-compatible endpoints (**Ollama**, **LM Studio**, **Vercel DeepSeek 1k/s**, and custom URLs) live under Advanced, with live API key validation on save and during onboarding.
 - **Hands-free local voice ($0) & microphone intelligence:**
   - **Earlybird-29M** bundled directly (`resources/Earlybird/`, ~17 MB, MIT) with a native C# SIMD Group-128 Q4/Q8 streaming decoder (zero Python required).
-  - **Optional Parakeet TDT & Silero VAD** powered by **sherpa-onnx** (downloaded in the background after non-blocking onboarding or via Settings to `%LOCALAPPDATA%\Benson\Models`). Includes **English (v2)** (`~460 MB`) and **Multilingual (v3)** (`~640 MB`, 25 languages).
-  - **Microphone & lock-screen resilience:** Pick any input device in Settings, prefer the built-in mic over Bluetooth headsets, hold open-mic handoff during speaker media playback, pause automatically on Windows lock/sleep and resume on unlock/wake, and retry immediately if WASAPI capture drops.
-  - **Windows Speech** fallback when Earlybird assets are absent, plus opt-in **OpenAI** (`gpt-4o-mini-transcribe`) and **Groq** (`whisper-large-v3-turbo`) cloud refine with privacy-safe context prompts.
+  - **Parakeet TDT voice pack & Silero VAD** powered by **sherpa-onnx** (downloaded in the background after non-blocking onboarding or via Settings to `%LOCALAPPDATA%\Benson\Models`). Speech recognition picks itself: Earlybird hears the wake phrase and Parakeet transcribes commands, **English (v2)** (`~460 MB`) when every Windows display language is English and **Multilingual (v3)** (`~640 MB`, 25 languages) otherwise.
+  - **Microphone & lock-screen resilience:** Pick any input device in Settings; Benson prefers the built-in mic over Bluetooth headsets, holds open-mic handoff during speaker media playback, pauses on Windows lock/sleep and resumes on unlock/wake, and retries immediately if WASAPI capture drops.
+  - **Windows Speech** hears everything when Earlybird assets are absent, and transcribes commands in a language the voice pack does not cover (Japanese, Chinese and others) when a Windows speech recognizer for it is installed.
   - **Local voice replies:** Bundled native `darian-{pico,nano,clear}.exe` helpers (via `scripts/build_darian.ps1`) with automatic fallback to Windows OneCore / SAPI TTS.
   - **Headless voice regression harness:** Run `Benson.exe --voice-regression` against the bundled `resources/Shared/` lexicon and corpus.
 - **Accurate reading, clicking, and chat-safe typing:**
@@ -35,14 +35,14 @@
   - **Chat-safe newlines:** Remaps `\n` to `Shift+Enter` in Slack, Discord, WhatsApp, Telegram, Microsoft Teams, ChatGPT, and browser chat/messaging tabs while preserving raw `Enter` in Mail and Notepad.
 - **Instant local commands ($0):** Open and close apps or websites (reusing exact-host browser tabs via CDP / UI Automation), live voice scrolling, live dictation, push-to-talk smart dictation, YouTube seeking, in-page find, window tiling (left/right/maximize with DWM border compensation), dark mode toggle, media/volume/brightness keys, zero-token local screen watchers, local reminders/scheduler, screen recording (`.mp4` via `ffmpeg` if available, `.avi` MJPEG fallback), personal memory (`memory.md`), and multi-step undo.
 - **Native Windows UI & controls:**
-  - Floating non-activating status pill with animated orb, **Pause / Resume** controls when you move the mouse during a task, concise dismissible error pill, draining open-mic countdown bar, Guide Mode controls, 4s Undo chip, Background CDP Mini-PiP preview, confirmation popover, and temporary click-dodge.
+  - Floating status bar that never takes focus, **Pause / Resume** controls when you move the mouse during a task, concise dismissible error pill, draining open-mic countdown bar, Guide Mode controls, 4s Undo chip, Background CDP Mini-PiP preview, confirmation popover, and temporary click-dodge.
   - Per-monitor click-through transparent HUD overlay with hand-drawn, OCR-snapped annotations, interactive step-by-step Guide Mode, Pre-Flight amber spotlight, custom lockstep cursor, and adaptive light/dark streaming reply cards.
   - Pure-black Dynamic Island Command Bar (`Alt + Space`, always hidden from screen shares via `WDA_EXCLUDEFROMCAPTURE`) with rotating example placeholders, mid-task steering mode, and 30-entry `↑`/`↓` history.
-  - System tray icon + docked dark Settings popover with provider readiness diagnostics, one-click **Copy Diagnostics**, **Developer** controls toggle, **Launch at Login**, daily update check, and keyless offline **Try Demo** preview.
+  - System tray icon + docked dark Settings popover with provider readiness diagnostics, one-click **Copy Diagnostics**, a **Show advanced** section for rarely needed switches, **Launch at Login**, and signed automatic updates, if you say yes to them (**Update automatically**).
 - **Private & secure by default:**
-  - **Local Privacy Shield** hides Benson overlays (`WDA_EXCLUDEFROMCAPTURE`) and masks password managers (`1Password`, `Bitwarden`, `KeePass`, `KeePassXC`, `Dashlane`, `LastPass`, `Proton Pass`, `Signal`, `Windows Security`) and custom blocked apps, plus password fields and OCR-detected API keys, JWTs, PEM keys, SSNs, and Luhn credit cards locally before upload.
+  - **Local Privacy Shield** (always on) hides Benson overlays (`WDA_EXCLUDEFROMCAPTURE`) and masks password managers (`1Password`, `Bitwarden`, `KeePass`, `KeePassXC`, `Dashlane`, `LastPass`, `Proton Pass`, `Signal`, `Windows Security`) and the apps and sites in your **Hidden apps and sites** list, plus password fields and OCR-detected API keys, JWTs, PEM keys, SSNs, and Luhn credit cards locally before upload. A browser tab on a bank, payment or password manager site (or a site you hide) is treated like a hidden app.
   - API keys are stored only in **Windows Credential Manager** (`CRED_TYPE_GENERIC` under `com.kenveroworks.benson.byok/*`).
-  - OS-layer **SafetyGate** hard-blocks credential/DPAPI/SAM/SSH/AWS/self-tampering commands and UAC dialogs, confirms destructive actions (voice or button, 15s timeout, session allowlist), and includes instant controls (move mouse to pause, `"STOP"`, `Alt + Esc`, or `Esc × 2` when active).
+  - OS-layer **SafetyGate** hard-blocks credential/DPAPI/SAM/SSH/AWS/self-tampering commands and UAC dialogs, confirms destructive actions (voice or button, 15s timeout), and includes instant controls (move mouse to pause, `"STOP"`, `Alt + Esc`, or `Esc × 2` when active).
 - **OS-layer controls & roadmap:** Move your mouse to pause with a **Resume** button, say **"sleep"** to end the open-mic window early, or stop immediately via **"stop"**, `Alt + Esc`, or `Esc × 2`. Dedicated local GUI models and real-time modes are on the roadmap.
 - **Built-in MCP server (`Benson.exe --mcp`):** Drive Windows safely over JSON-RPC 2.0 stdio (`2024-11-05`, `benson-windows`) from Claude Code, Cursor, or Codex using `benson_*` tools (legacy `jarvis_*` aliases remain accepted).
 - **One-shot runs (`Benson.exe --run "<task>" [--max-turns N] [--json]`):** Carry out one instruction with the normal agent loop and no UI, with the key and model from `BENSON_API_KEY`, `BENSON_PROVIDER` and `BENSON_MODEL`. Confirmations are declined, and a JSON summary (status, turns, actions, time, cost) is printed. Shared with the Linux app; see the [Linux README](../linux/README.md#one-shot-runs---run) for the details.

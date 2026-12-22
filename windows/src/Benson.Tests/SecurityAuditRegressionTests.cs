@@ -153,7 +153,7 @@ public sealed class SecurityAuditRegressionTests
     }
 
     [Test]
-    public void WatchScreen_And_SessionAllowKey_Rules()
+    public void WatchScreen_And_RiskKey_Rules()
     {
         Assert.That(SafetyGate.EvaluateRisk(new ActionStep { Op = "watch_screen", Condition = "button turns green" }, webTainted: false), Is.Null);
         Assert.That(SafetyGate.EvaluateRisk(new ActionStep { Op = "watch_screen", Condition = "button turns green", ThenCommand = "open notepad" }, webTainted: false), Is.Not.Null);
@@ -161,37 +161,7 @@ public sealed class SecurityAuditRegressionTests
 
         var r1 = new SafetyRisk("Delete item", "Delete", "file-a.txt");
         var r2 = new SafetyRisk("Delete item", "Delete", "file-b.txt");
-        Assert.That(SafetyGate.SessionAllowKey(r1), Is.Not.EqualTo(SafetyGate.SessionAllowKey(r2)));
-
-        var gate = new SafetyGate();
-        var shellRisk = new SafetyRisk("Run shell command", "Run shell", "echo hi");
-        var scriptRisk = new SafetyRisk("Run automation script", "Run script", "1+1");
-        var taintedRisk = new SafetyRisk("Opening terminal after web content", "Open pwsh", "pwsh");
-        gate.AllowForSession(r1);
-        gate.AllowForSession(shellRisk);
-        gate.AllowForSession(scriptRisk);
-        gate.AllowForSession(taintedRisk);
-
-        Assert.That(gate.IsAllowedForSession(r1), Is.True);
-        Assert.That(gate.IsAllowedForSession(r2), Is.False);
-        Assert.That(gate.IsAllowedForSession(shellRisk), Is.False);
-        Assert.That(gate.IsAllowedForSession(scriptRisk), Is.False);
-        Assert.That(gate.IsAllowedForSession(taintedRisk), Is.False);
-    }
-
-    [Test]
-    public void VoiceConfirmation_RejectsNegations()
-    {
-        Assert.That(VoiceCommandParsers.IsConfirmWord("confirm"), Is.True);
-        Assert.That(VoiceCommandParsers.IsConfirmWord("go ahead"), Is.True);
-        Assert.That(VoiceCommandParsers.IsConfirmWord("approve"), Is.True);
-        Assert.That(VoiceCommandParsers.IsConfirmWord("yes please"), Is.False);
-        Assert.That(VoiceCommandParsers.IsConfirmWord("no, don't confirm"), Is.False);
-        Assert.That(VoiceCommandParsers.IsConfirmWord("don\u2019t confirm"), Is.False);
-        Assert.That(VoiceCommandParsers.IsConfirmWord("never confirm"), Is.False);
-        Assert.That(VoiceCommandParsers.IsConfirmWord("cancel approve"), Is.False);
-        Assert.That(VoiceCommandParsers.IsConfirmWord("please confirm that action right now"), Is.False);
-        Assert.That(VoiceCommandParsers.IsDenyWord("no, don't confirm"), Is.True);
+        Assert.That(SafetyGate.RiskKey(r1), Is.Not.EqualTo(SafetyGate.RiskKey(r2)));
     }
 
     [Test]

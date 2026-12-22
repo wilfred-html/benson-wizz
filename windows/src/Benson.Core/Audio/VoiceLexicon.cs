@@ -687,7 +687,8 @@ public sealed record VoiceLexicon
                 ["benson"] =
                 [
                     "penson", "vincent", "bensen", "bensin", "bentsen", "bentson", "bensons", "jensen", "hanson",
-                    "incent", "enson", "ensen", "inson", "venson", "vinson", "menson", "fenson"
+                    "incent", "enson", "ensen", "inson", "venson", "vinson", "menson", "fenson",
+                    "benes", "baynes", "bainson", "bains"
                 ]
             },
             FuzzyBlockedWords =
@@ -745,7 +746,7 @@ public sealed record VoiceLexicon
                 InstantCommandMs = 300,
                 LiveDictationMs = 600,
                 MinSinceTextMs = 120,
-                SpeculativeDraftMs = 240
+                SpeculativeDraftMs = 150
             },
             Apple = new EngineEndpointConfig
             {
@@ -755,14 +756,14 @@ public sealed record VoiceLexicon
                 InstantCommandMs = 340,
                 LiveDictationMs = 720,
                 MinSinceTextMs = 160,
-                SpeculativeDraftMs = 260
+                SpeculativeDraftMs = 180
             },
             TrailingContinuationMs = 2200,
             PureScrollMs = 240,
             SteeringTrailingMs = 1800,
             SteeringShortMs = 620,
             SteeringMs = 440,
-            PerceptionWarmupMs = 220,
+            PerceptionWarmupMs = 130,
             FallbackCompleteMs = 850,
             FallbackShortMs = 1100,
             FallbackTrailingMs = 2500,
@@ -792,7 +793,7 @@ public sealed record VoiceLexicon
         English = new EnglishPack
         {
             Stop = ["stop", "abort", "halt", "freeze"],
-            Confirm = ["confirm", "confirm action", "approve", "approved", "go ahead"],
+            Confirm = ["allow", "confirm", "confirm action", "approve", "approved", "go ahead"],
             Deny = ["cancel", "no", "stop", "abort", "never mind", "deny"],
             SleepPhrases =
             [
@@ -835,38 +836,38 @@ public sealed record VoiceLexicon
             ["es"] = new LocalePack
             {
                 Stop = ["alto", "detente", "para", "basta"],
-                Confirm = ["confirmar", "confirmo", "confirma", "adelante", "aprobar"],
-                Deny = ["cancelar", "cancela", "no", "alto", "olv\u00eddalo"]
+                Confirm = ["confirmar", "confirmo", "confirma", "adelante", "aprobar", "permitir", "permite"],
+                Deny = ["cancelar", "cancela", "no", "alto", "olv\u00eddalo", "denegar"]
             },
             ["fr"] = new LocalePack
             {
                 Stop = ["arr\u00eate", "arr\u00eater", "stoppe", "stop"],
-                Confirm = ["confirmer", "confirme", "valider", "vas-y", "approuver"],
-                Deny = ["annuler", "annule", "non", "arr\u00eate", "laisse tomber"]
+                Confirm = ["confirmer", "confirme", "valider", "vas-y", "approuver", "autoriser", "autorise"],
+                Deny = ["annuler", "annule", "non", "arr\u00eate", "laisse tomber", "refuser", "pas"]
             },
             ["de"] = new LocalePack
             {
                 Stop = ["stopp", "halt", "anhalten", "abbrechen"],
-                Confirm = ["best\u00e4tigen", "best\u00e4tige", "best\u00e4tigt", "mach weiter", "genehmigen"],
-                Deny = ["abbrechen", "nein", "stopp", "vergiss es"]
+                Confirm = ["best\u00e4tigen", "best\u00e4tige", "best\u00e4tigt", "mach weiter", "genehmigen", "erlauben", "erlaube"],
+                Deny = ["abbrechen", "nein", "stopp", "vergiss es", "ablehnen", "nicht"]
             },
             ["it"] = new LocalePack
             {
                 Stop = ["ferma", "fermati", "basta", "stop"],
-                Confirm = ["conferma", "confermo", "confermare", "procedi", "approva"],
-                Deny = ["annulla", "annullare", "no", "ferma", "lascia stare"]
+                Confirm = ["conferma", "confermo", "confermare", "procedi", "approva", "consenti", "permetti"],
+                Deny = ["annulla", "annullare", "no", "ferma", "lascia stare", "nega", "non"]
             },
             ["pt"] = new LocalePack
             {
                 Stop = ["pare", "para", "parar", "chega"],
-                Confirm = ["confirmar", "confirmo", "confirma", "pode ir", "aprovar"],
-                Deny = ["cancelar", "cancela", "n\u00e3o", "pare", "esquece"]
+                Confirm = ["confirmar", "confirmo", "confirma", "pode ir", "aprovar", "permitir", "permite"],
+                Deny = ["cancelar", "cancela", "n\u00e3o", "pare", "esquece", "negar"]
             },
             ["nl"] = new LocalePack
             {
                 Stop = ["stop", "halt", "ophouden"],
-                Confirm = ["bevestig", "bevestigen", "ga door", "goedkeuren"],
-                Deny = ["annuleer", "annuleren", "nee", "stop", "laat maar"]
+                Confirm = ["bevestig", "bevestigen", "ga door", "goedkeuren", "toestaan"],
+                Deny = ["annuleer", "annuleren", "nee", "stop", "laat maar", "weigeren", "niet"]
             }
         }
     };

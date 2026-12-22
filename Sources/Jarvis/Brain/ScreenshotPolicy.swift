@@ -6,8 +6,8 @@ public enum ScreenshotPolicy {
     /// Long-edge and visual-token limits of Anthropic's high-resolution image tier.
     public static let highResMaxLongEdge = 2576
     public static let highResMaxImageTokens = 4784
-    /// JPEG quality for the standard size and for the high-resolution tier.
-    public static let standardJPEGQuality: CGFloat = 0.65
+    /// JPEG quality for the standard size (0.74 directly from 1280px ring buffer) and for the high-resolution tier.
+    public static let standardJPEGQuality: CGFloat = 0.74
     public static let highResJPEGQuality: CGFloat = 0.8
 
     /// Models on the high-resolution tier (Claude Opus 4.7 and every later model, per Anthropic's image limits).
@@ -76,6 +76,40 @@ public enum ScreenshotPolicy {
         "who sent", "who wrote", "when is this", "how much is this", "is this correct", "what's wrong with this",
         "whats wrong with this", "what is wrong with this"
     ]
+
+    /// Visual words that indicate the command needs actual rendered pixels (color, layout, images, charts, icons).
+    private static let visualPixelCues: [String] = [
+        "color", "colour", "image", "picture", "photo", "chart", "graph", "looks like", "look like",
+        "red ", "blue ", "green ", "yellow ", "orange ", "purple ", "icon", "logo", "thumbnail",
+        "screenshot", "diagram", "map", "drawing", "layout", "design", "circle", "highlight",
+        "arrow", "draw", "annotate", "what's on", "what is on", "what am i looking at", "look at"
+    ]
+
+    /// True when the command explicitly asks about visual pixels (colors, images, charts, annotations, icons).
+    public static func commandRequiresVisualPixels(_ command: String) -> Bool {
+        let low = " " + command.replacingOccurrences(of: "\u{2019}", with: "'").lowercased() + " "
+        if visualPixelCues.contains(where: { low.contains($0) }) { return true }
+        return visualCommandCues.contains(where: { low.contains($0) })
+    }
+
+    /// True when Turn 1 has a rich page tree from Benson's browser extension (at least 4 listed controls) AND the
+    /// command is non-visual, so Benson can skip uploading a screenshot on Turn 1 and fall back via
+    /// `need_screenshot` or a retry if pixels are needed. Native apps keep their screenshot on every turn
+    /// (`AppState.screenshotEveryTurn`): TextEdit, Notes, Mail and Finder failed without one, however long their
+    /// accessibility list.
+    public static func canSkipTurn1ScreenshotForRichTree(
+        command: String,
+        fromBrowserExtension: Bool,
+        interactiveElementCount: Int,
+        forced: Bool,
+        hasExplicitZoom: Bool,
+        hasFilmstrip: Bool,
+        recovering: Bool
+    ) -> Bool {
+        guard !forced, !hasExplicitZoom, !hasFilmstrip, !recovering else { return false }
+        guard !commandRequiresVisualPixels(command) else { return false }
+        return fromBrowserExtension && interactiveElementCount >= 4
+    }
 
     /// True when the first turn should carry a screenshot because the command is about what is on screen.
     public static func commandWantsVision(_ command: String) -> Bool {

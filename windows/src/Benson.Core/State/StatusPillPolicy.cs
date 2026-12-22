@@ -234,7 +234,7 @@ public static class StatusPillPolicy
                 return live;
             }
             case JarvisPhase.Confirming:
-                return "Confirm action";
+                return "Waiting for you";
             case JarvisPhase.Error:
                 return "Error";
             case JarvisPhase.Paused:

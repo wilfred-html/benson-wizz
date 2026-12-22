@@ -10,7 +10,8 @@ private struct SpeechEnhanceJob: Sendable {
     let mic: [Float]
     let referenceWindow: [Float]
     let needsReset: Bool
-    let onOutput: @Sendable ([Float]) -> Void
+    /// The output samples, and whether LocalVQE changed them (false: passed through unchanged).
+    let onOutput: @Sendable ([Float], Bool) -> Void
 }
 
 /// Optional, strictly opt-in (default OFF) neural acoustic echo cancellation (AEC) & noise suppression
@@ -376,9 +377,10 @@ public final class SpeechEnhancerController {
     /// Non-blocking entry point safe to invoke from a CoreAudio input tap.
     /// Passes `mic16k` directly to `onOutput` with 0% neural CPU when off, not ready, headphones are active,
     /// or far-end speaker RMS `< 0.002`. Otherwise enqueues onto the single serialized `LocalVqeStream` consumer.
+    /// `onOutput` gets the samples and whether LocalVQE enhanced them (false when they passed through as they were).
     public nonisolated func enqueueAndEnhance(
         _ mic16k: [Float],
-        onOutput: @escaping @Sendable ([Float]) -> Void
+        onOutput: @escaping @Sendable ([Float], Bool) -> Void
     ) {
         guard !mic16k.isEmpty else { return }
 
@@ -391,14 +393,14 @@ public final class SpeechEnhancerController {
         }
         let latestRMS = loopback.latestRMSIfFresh()
         guard let gate, latestRMS >= Self.minReferenceRMS else {
-            onOutput(mic16k)
+            onOutput(mic16k, false)
             return
         }
 
         let neededRef = max(Self.delayWindowSamples, mic16k.count) + Self.defaultMaxLag + 256
         let refSnap = loopback.readRecent(count: neededRef)
         guard max(refSnap.rms, latestRMS) >= Self.minReferenceRMS, !refSnap.samples.isEmpty else {
-            onOutput(mic16k)
+            onOutput(mic16k, false)
             return
         }
 
@@ -635,7 +637,7 @@ private actor SpeechEnhancerWorker {
 
     private func process(_ job: SpeechEnhanceJob) async {
         guard let stream else {
-            job.onOutput(job.mic)
+            job.onOutput(job.mic, false)
             return
         }
 
@@ -672,12 +674,12 @@ private actor SpeechEnhancerWorker {
         do {
             let enhanced = try await stream.enhance(mic: job.mic, reference: alignedRef)
             if !enhanced.isEmpty {
-                job.onOutput(enhanced)
+                job.onOutput(enhanced, true)
             }
         } catch {
             // Fail open to unmodified mic audio on transient inference error.
             lastDelayEstimateTime = 0
-            job.onOutput(job.mic)
+            job.onOutput(job.mic, false)
         }
     }
 }

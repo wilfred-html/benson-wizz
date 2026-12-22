@@ -50,6 +50,124 @@ public enum CompletionCheck {
         return terms
     }
 
+    // MARK: - Local verdict
+
+    /// What the local look found. Only a confident failure is told to the user; when unsure, Benson logs it.
+    public enum LocalVerdict: Equatable, Sendable {
+        case confirmed(String)
+        case unsure(String)
+        case failed(String)
+
+        public var reason: String {
+            switch self {
+            case .confirmed(let why), .unsure(let why), .failed(let why): return why
+            }
+        }
+    }
+
+    public struct LocalEvidence: Equatable, Sendable {
+        /// The expected text, or its opening words, is on screen.
+        public var expectedSeen: Bool
+        /// How many of the expectation's key words are on screen, out of how many it has.
+        public var keyWordsSeen: Int
+        public var keyWordsTotal: Int
+        /// The screen kept changing through the settle wait (a reply streaming in, a page loading).
+        public var screenStillChanging: Bool
+        /// The text Benson typed is still in the focused input, so it was not sent. Nil when not known.
+        public var typedTextStillInInput: Bool?
+        /// The focused input that held the typed text is empty now, so it was sent. Nil when not known.
+        public var inputEmptied: Bool?
+        /// The task typed something and sent it.
+        public var sent: Bool
+        /// The expected text was already on screen before the last step.
+        public var expectedSeenBefore: Bool
+        /// The app in front, its window, the page address or the Space changed during the task.
+        public var stateChanged: Bool
+
+        public init(
+            expectedSeen: Bool = false,
+            keyWordsSeen: Int = 0,
+            keyWordsTotal: Int = 0,
+            screenStillChanging: Bool = false,
+            typedTextStillInInput: Bool? = nil,
+            inputEmptied: Bool? = nil,
+            sent: Bool = false,
+            expectedSeenBefore: Bool = false,
+            stateChanged: Bool = false
+        ) {
+            self.expectedSeen = expectedSeen
+            self.keyWordsSeen = keyWordsSeen
+            self.keyWordsTotal = keyWordsTotal
+            self.screenStillChanging = screenStillChanging
+            self.typedTextStillInInput = typedTextStillInInput
+            self.inputEmptied = inputEmptied
+            self.sent = sent
+            self.expectedSeenBefore = expectedSeenBefore
+            self.stateChanged = stateChanged
+        }
+    }
+
+    /// A sent message shows differently on every site (a chat app restyles it, an assistant starts answering),
+    /// so the check is fuzzy: the text or most of its key words on screen, the input emptied, or a reply still
+    /// streaming in all count as success. The one confident failure is the typed text still sitting in the
+    /// input. Anything else is unsure, which Benson only logs.
+    ///
+    /// Without a send, a page that keeps changing says nothing (it may be a video), and neither do words that were on
+    /// screen before the step, unless something else changed with them.
+    public static func localVerdict(_ e: LocalEvidence) -> LocalVerdict {
+        if e.typedTextStillInInput == true {
+            return .failed("the typed text is still in the box, so it was not sent")
+        }
+        let wordsCount = e.sent || e.stateChanged || !e.expectedSeenBefore
+        if e.expectedSeen, wordsCount { return .confirmed("the expected text is on screen") }
+        if e.keyWordsTotal > 0, e.keyWordsSeen >= min(2, e.keyWordsTotal), wordsCount {
+            return .confirmed("\(e.keyWordsSeen) of its \(e.keyWordsTotal) key words are on screen")
+        }
+        if e.inputEmptied == true { return .confirmed("the input emptied after sending") }
+        if e.screenStillChanging, e.sent { return .confirmed("the page is still changing, likely a reply streaming in") }
+        if e.expectedSeen { return .unsure("the expected text was there before") }
+        return .unsure("the expected text is not visible")
+    }
+
+    /// Only a confident failure is said out loud and remembered; confirmed and unsure results stay in the log,
+    /// so a doubt never becomes something the model feels it has to report on next turn.
+    public static func shouldTellUser(_ verdict: LocalVerdict) -> Bool {
+        if case .failed = verdict { return true }
+        return false
+    }
+
+    private static let keyWordStopWords: Set<String> = [
+        "about", "after", "again", "also", "because", "been", "being", "could", "does", "doing", "from", "have",
+        "into", "just", "like", "more", "most", "much", "must", "only", "other", "over", "should", "some", "such",
+        "than", "that", "their", "them", "then", "there", "these", "they", "this", "those", "very", "were", "what",
+        "when", "where", "which", "while", "will", "with", "would", "your", "yours", "please", "thanks"
+    ]
+
+    /// The words that carry an expectation, longest first (at most four), for the fuzzy look.
+    public static func keyWords(for expected: String) -> [String] {
+        let words = expected.lowercased()
+            .split { !$0.isLetter && !$0.isNumber }
+            .map(String.init)
+            .filter { $0.count >= 4 && !keyWordStopWords.contains($0) }
+        var seen = Set<String>()
+        let unique = words.filter { seen.insert($0).inserted }
+        return Array(unique.sorted { $0.count > $1.count }.prefix(4))
+    }
+
+    /// True when the input's text still holds what was typed (its opening, ignoring case and spacing).
+    public static func inputStillHolds(typed: String, inputValue: String) -> Bool {
+        func squash(_ s: String) -> String {
+            s.lowercased().filter { $0.isLetter || $0.isNumber }
+        }
+        let t = squash(typed)
+        let v = squash(inputValue)
+        guard t.count >= 4, !v.isEmpty else { return false }
+        return v.contains(String(t.prefix(24)))
+    }
+
+    /// Said when the typed text is still in the box after the send.
+    public static let notSentReply = "That does not look sent: the text is still in the box. Check it, or have me retry."
+
     public static func unconfirmedReply(expected: String) -> String {
         let shown = expected.trimmingCharacters(in: .whitespacesAndNewlines).prefix(60)
         return "I could not confirm that worked: I do not see \"\(shown)\" on screen. Check it, or have me retry."

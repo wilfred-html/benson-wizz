@@ -187,11 +187,10 @@ public sealed class ParityImprovementsTests
     }
 
     [Test]
-    public void SafetyGate_HardensCdpEvalSessionAllowRememberAndFullPayloadKey()
+    public void SafetyGate_AsksAboutRiskyBrowserScriptsAndTellsPayloadsApart()
     {
         var taintedEval = SafetyGate.EvaluateRisk(new ActionStep { Op = "cdp_eval", Script = "document.title" }, webTainted: true);
         Assert.That(taintedEval, Is.Not.Null);
-        Assert.That(taintedEval!.AllowSessionRemember, Is.False);
 
         string[] riskyJs =
         [
@@ -204,28 +203,23 @@ public sealed class ParityImprovementsTests
         {
             var r = SafetyGate.EvaluateRisk(new ActionStep { Op = "cdp_eval", Script = js });
             Assert.That(r, Is.Not.Null, $"Missed risky cdp_eval: {js}");
-            Assert.That(r!.AllowSessionRemember, Is.False, $"Should disallow session remember: {js}");
-            Assert.That(SafetyGate.IsSessionAllowable(r), Is.False);
         }
 
         var exeRisk = SafetyGate.EvaluateRisk(new ActionStep { Op = "open_app", Target = "cmd.exe" }, webTainted: true);
         Assert.That(exeRisk, Is.Not.Null);
-        Assert.That(exeRisk!.AllowSessionRemember, Is.False);
         var fullPathExeRisk = SafetyGate.EvaluateRisk(new ActionStep { Op = "open_app", Target = @"C:\Program Files\PowerShell\7\pwsh.exe" }, webTainted: true);
         Assert.That(fullPathExeRisk, Is.Not.Null);
-        Assert.That(fullPathExeRisk!.AllowSessionRemember, Is.False);
 
         string sharedPrefix = new('x', 150);
         var r1 = new SafetyRisk("Reason", "Summary", sharedPrefix[..100], HardBlocked: false, FullPayload: sharedPrefix + "A");
         var r2 = new SafetyRisk("Reason", "Summary", sharedPrefix[..100], HardBlocked: false, FullPayload: sharedPrefix + "B");
-        string k1 = SafetyGate.SessionAllowKey(r1);
-        string k2 = SafetyGate.SessionAllowKey(r2);
+        string k1 = SafetyGate.RiskKey(r1);
+        string k2 = SafetyGate.RiskKey(r2);
         Assert.That(k1.Length, Is.EqualTo(64));
         Assert.That(k1, Is.Not.EqualTo(k2));
 
         var termRisk = SafetyGate.EvaluateRisk(new ActionStep { Op = "type_text", Text = "rm -rf /tmp/foo" }, frontmostApp: "Windows Terminal");
         Assert.That(termRisk, Is.Not.Null);
-        Assert.That(SafetyGate.IsSessionAllowable(termRisk!), Is.False);
     }
 
     [Test]

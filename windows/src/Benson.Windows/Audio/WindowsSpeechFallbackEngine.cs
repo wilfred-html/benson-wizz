@@ -2,6 +2,7 @@ using System.IO;
 using System.Runtime.InteropServices;
 using System.Speech.AudioFormat;
 using Benson.Core.Abstractions;
+using Benson.Core.Audio;
 using SapiRec = System.Speech.Recognition;
 
 namespace Benson.Windows.Audio;
@@ -9,7 +10,9 @@ namespace Benson.Windows.Audio;
 /// <summary>
 /// Offline Windows SAPI (<see cref="SapiRec.SpeechRecognitionEngine"/>) dictation fallback fed
 /// 16 kHz mono Int16 PCM via a bounded blocking ring stream. Gracefully no-ops if no Windows
-/// speech recognition language pack is installed.
+/// speech recognition language pack is installed. It hears everything only when the Earlybird weights are
+/// missing; it also transcribes recorded commands in a language the Parakeet voice pack does not cover
+/// (<see cref="TranscribePcm16Async"/>).
 /// </summary>
 public sealed class WindowsSpeechFallbackEngine : IWindowsSpeechEngine
 {
@@ -144,6 +147,100 @@ public sealed class WindowsSpeechFallbackEngine : IWindowsSpeechEngine
         string text = (e.Result?.Text ?? string.Empty).Trim();
         if (text.Length == 0) return;
         try { TranscriptReceived?.Invoke(text, true); } catch { }
+    }
+
+    /// <summary>Two-letter codes of the installed Windows speech recognizers' languages.</summary>
+    public IReadOnlySet<string> InstalledLanguages
+    {
+        get
+        {
+            var set = new HashSet<string>(StringComparer.Ordinal);
+            try
+            {
+                foreach (var r in SapiRec.SpeechRecognitionEngine.InstalledRecognizers())
+                {
+                    var code = SpeechLanguagePlan.LanguageCode(r.Culture.Name);
+                    if (code.Length > 0) set.Add(code);
+                }
+            }
+            catch
+            {
+            }
+            return set;
+        }
+    }
+
+    /// <summary>
+    /// Transcribes a recorded 16 kHz mono command with the installed recognizer for <paramref name="languageTag"/>
+    /// (the exact culture, else the same language). Null when there is no such recognizer or nothing was heard.
+    /// </summary>
+    public async Task<string?> TranscribePcm16Async(short[] pcm16k, string languageTag, CancellationToken ct = default)
+    {
+        if (pcm16k is null || pcm16k.Length < 1_600) return null;
+        var info = RecognizerFor(languageTag);
+        if (info is null) return null;
+
+        var bytes = MemoryMarshal.AsBytes(pcm16k.AsSpan()).ToArray();
+        // Trailing silence lets the recognizer close the last phrase.
+        Array.Resize(ref bytes, bytes.Length + 19_200);
+        SapiRec.SpeechRecognitionEngine? engine = null;
+        var parts = new List<string>();
+        var done = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+        try
+        {
+            engine = new SapiRec.SpeechRecognitionEngine(info);
+            engine.LoadGrammar(new SapiRec.DictationGrammar());
+            engine.SetInputToAudioStream(new MemoryStream(bytes, writable: false), new SpeechAudioFormatInfo(16_000, AudioBitsPerSample.Sixteen, AudioChannel.Mono));
+            engine.InitialSilenceTimeout = TimeSpan.FromSeconds(3);
+            engine.BabbleTimeout = TimeSpan.Zero;
+            engine.EndSilenceTimeout = TimeSpan.FromMilliseconds(450);
+            engine.SpeechRecognized += (_, e) =>
+            {
+                var text = (e.Result?.Text ?? string.Empty).Trim();
+                if (text.Length > 0) lock (parts) parts.Add(text);
+            };
+            engine.RecognizeCompleted += (_, _) => done.TrySetResult(true);
+            engine.RecognizeAsync(SapiRec.RecognizeMode.Multiple);
+            await done.Task.WaitAsync(TimeSpan.FromSeconds(8), ct).ConfigureAwait(false);
+        }
+        catch (OperationCanceledException) when (ct.IsCancellationRequested)
+        {
+            return null;
+        }
+        catch
+        {
+            // Timeout or a recognizer error: keep what was heard.
+        }
+        finally
+        {
+            if (engine is not null)
+            {
+                try { engine.RecognizeAsyncCancel(); } catch { }
+                try { engine.Dispose(); } catch { }
+            }
+        }
+        lock (parts)
+        {
+            var joined = string.Join(" ", parts).Trim();
+            return joined.Length > 0 ? joined : null;
+        }
+    }
+
+    private static SapiRec.RecognizerInfo? RecognizerFor(string? languageTag)
+    {
+        try
+        {
+            var installed = SapiRec.SpeechRecognitionEngine.InstalledRecognizers();
+            var tag = (languageTag ?? string.Empty).Trim();
+            var code = SpeechLanguagePlan.LanguageCode(tag);
+            if (code.Length == 0) return null;
+            return installed.FirstOrDefault(r => r.Culture.Name.Equals(tag, StringComparison.OrdinalIgnoreCase))
+                   ?? installed.FirstOrDefault(r => SpeechLanguagePlan.LanguageCode(r.Culture.Name) == code);
+        }
+        catch
+        {
+            return null;
+        }
     }
 
     private static SapiRec.RecognizerInfo? SelectRecognizer()

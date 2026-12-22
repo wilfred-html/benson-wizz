@@ -86,14 +86,17 @@ public final class HUDOverlayController {
             .combineLatest(appState.$pendingConfirmation)
             .combineLatest(CursorOverlayState.shared.$agentCursorPoint)
             .combineLatest(GuideModeController.shared.$activeSteps, GuideModeController.shared.$currentStepIndex)
-            .sink { [weak self] combined, steps, stepIdx in
+            .combineLatest(ElementHintSession.shared.$activeHints)
+            .sink { [weak self] combinedAll, activeHints in
+                let (combined, steps, stepIdx) = combinedAll
                 let ((drawings, pendingConfirm), cursorPoint) = combined
                 let currentGuide = (stepIdx >= 0 && stepIdx < steps.count) ? steps[stepIdx] : nil
                 self?.syncPanelVisibility(
                     drawings: drawings,
                     pendingConfirm: pendingConfirm,
                     cursorPoint: cursorPoint,
-                    guideStep: currentGuide
+                    guideStep: currentGuide,
+                    elementHints: activeHints
                 )
             }
             .store(in: &cancellables)
@@ -275,7 +278,8 @@ public final class HUDOverlayController {
             drawings: appState.drawings,
             pendingConfirm: appState.pendingConfirmation,
             cursorPoint: CursorOverlayState.shared.agentCursorPoint,
-            guideStep: GuideModeController.shared.currentStep
+            guideStep: GuideModeController.shared.currentStep,
+            elementHints: ElementHintSession.shared.activeHints
         )
         syncReplyPanelFromCurrentState(appState: appState)
     }
@@ -790,12 +794,17 @@ public final class HUDOverlayController {
         drawings: [HUDDrawing],
         pendingConfirm: PendingConfirmation?,
         cursorPoint: CGPoint?,
-        guideStep: GuideModeController.StepItem?
+        guideStep: GuideModeController.StepItem?,
+        elementHints: [ElementHint] = []
     ) -> Bool {
         if let cursorPoint, cgFrame.contains(cursorPoint) {
             return true
         }
         if let guideStep, cgFrame.insetBy(dx: -80, dy: -80).contains(guideStep.center) {
+            return true
+        }
+        if !elementHints.isEmpty,
+           elementHints.contains(where: { cgFrame.insetBy(dx: -40, dy: -40).intersects($0.rect) }) {
             return true
         }
         if let targetRect = pendingConfirm?.targetRect,
@@ -815,7 +824,8 @@ public final class HUDOverlayController {
         drawings: [HUDDrawing],
         pendingConfirm: PendingConfirmation?,
         cursorPoint: CGPoint?,
-        guideStep: GuideModeController.StepItem?
+        guideStep: GuideModeController.StepItem?,
+        elementHints: [ElementHint] = []
     ) {
         for (idx, entry) in panels.enumerated() {
             let needsVisible = screenNeedsVisibility(
@@ -823,7 +833,8 @@ public final class HUDOverlayController {
                 drawings: drawings,
                 pendingConfirm: pendingConfirm,
                 cursorPoint: cursorPoint,
-                guideStep: guideStep
+                guideStep: guideStep,
+                elementHints: elementHints
             )
             if needsVisible {
                 hideTasks[idx]?.cancel()
@@ -844,13 +855,63 @@ public final class HUDOverlayController {
                         drawings: state.drawings,
                         pendingConfirm: state.pendingConfirmation,
                         cursorPoint: CursorOverlayState.shared.agentCursorPoint,
-                        guideStep: GuideModeController.shared.currentStep
+                        guideStep: GuideModeController.shared.currentStep,
+                        elementHints: ElementHintSession.shared.activeHints
                     )
                     if !stillNeeded {
                         self.panels[idx].panel.orderOut(nil)
                     }
                 }
             }
+        }
+    }
+}
+
+/// High-contrast `[1] [2] [3]` numbered disambiguation and on-demand element hint badges.
+private struct HUDElementHintsLayerView: View {
+    @ObservedObject var hintSession: ElementHintSession
+    let cgScreenFrame: CGRect
+
+    var body: some View {
+        let localHints = hintSession.activeHints.filter {
+            cgScreenFrame.insetBy(dx: -40, dy: -40).intersects($0.rect)
+        }
+        if !localHints.isEmpty {
+            ZStack(alignment: .topLeading) {
+                ForEach(localHints) { hint in
+                    let localRect = CGRect(
+                        x: hint.rect.minX - cgScreenFrame.minX,
+                        y: hint.rect.minY - cgScreenFrame.minY,
+                        width: max(18, hint.rect.width),
+                        height: max(16, hint.rect.height)
+                    )
+                    let badgeX = min(max(localRect.minX + 12, 16), max(16, cgScreenFrame.width - 20))
+                    let badgeY = min(max(localRect.minY + 10, 16), max(16, cgScreenFrame.height - 20))
+                    ZStack {
+                        RoundedRectangle(cornerRadius: 6, style: .continuous)
+                            .stroke(Color.yellow.opacity(0.85), lineWidth: 1.5)
+                            .frame(width: localRect.width + 4, height: localRect.height + 4)
+                            .position(x: localRect.midX, y: localRect.midY)
+
+                        Text("\(hint.number)")
+                            .font(.system(size: 12, weight: .heavy, design: .rounded))
+                            .foregroundStyle(Color.black)
+                            .padding(.horizontal, 6)
+                            .padding(.vertical, 2)
+                            .background(
+                                RoundedRectangle(cornerRadius: 6, style: .continuous)
+                                    .fill(Color(red: 1.0, green: 0.85, blue: 0.22))
+                                    .overlay(
+                                        RoundedRectangle(cornerRadius: 6, style: .continuous)
+                                            .stroke(Color.black.opacity(0.85), lineWidth: 1.2)
+                                    )
+                            )
+                            .shadow(color: Color.black.opacity(0.45), radius: 4, y: 2)
+                            .position(x: badgeX, y: badgeY)
+                    }
+                }
+            }
+            .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
         }
     }
 }
@@ -1089,6 +1150,9 @@ public struct HUDCanvasView: View {
 
             // Layer 1.5: C10 Interactive "Guide Me" pulsing step ring + arrow + badge
             HUDGuideStepLayerView(guideController: GuideModeController.shared, cgScreenFrame: cgScreenFrame)
+
+            // Layer 1.6: [1] [2] [3] Visual Disambiguation & On-Demand Element Hint Badges
+            HUDElementHintsLayerView(hintSession: ElementHintSession.shared, cgScreenFrame: cgScreenFrame)
 
             // Layer 1.75: C11a Visual Pre-Flight amber spotlight bounding box over target awaiting confirmation
             if let pending = appState.pendingConfirmation,

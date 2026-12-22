@@ -6,62 +6,20 @@ import XCTest
 
 final class AudioUpgradeTests: XCTestCase {
 
-    // MARK: - 1. Tri-State TranscriptionOutcome & Cloud Parsing
+    // MARK: - 1. Tri-State TranscriptionOutcome and the Apple language fallback
 
-    func testTranscriptionOutcomeAndCloudResponseParsing() throws {
+    func testTranscriptionOutcomeCases() {
         // Explicit Equatable / Sendable case distinction
         XCTAssertEqual(TranscriptionOutcome.text("open Safari", latencyMs: 120), .text("open Safari", latencyMs: 120))
         XCTAssertNotEqual(TranscriptionOutcome.emptySilence(latencyMs: 80), .unavailable)
         XCTAssertNotEqual(TranscriptionOutcome.emptySilence(latencyMs: 80), .text("", latencyMs: 80))
-
-        // Real transcript -> .text
-        let realJSON = try XCTUnwrap(#"{"text": "  Open YouTube  "}"#.data(using: .utf8))
-        XCTAssertEqual(
-            CloudSTTClient.parseTranscriptionOutcome(realJSON, latencyMs: 145),
-            .text("Open YouTube", latencyMs: 145)
-        )
-        XCTAssertEqual(CloudSTTClient.parseTranscriptionResponse(realJSON), "Open YouTube")
-
-        // Empty / punctuation-only / classic Whisper silence hallucinations -> .emptySilence (NOT .unavailable)
-        for sample in ["", "   ", ".", "Thank you.", "thanks for watching!", "you", "bye", "MBC"] {
-            let payload = try JSONSerialization.data(withJSONObject: ["text": sample])
-            XCTAssertEqual(
-                CloudSTTClient.parseTranscriptionOutcome(payload, latencyMs: 92),
-                .emptySilence(latencyMs: 92),
-                "Expected .emptySilence for '\(sample)'"
-            )
-            XCTAssertNil(CloudSTTClient.parseTranscriptionResponse(payload))
-        }
-
-        // Malformed JSON or missing "text" key -> .unavailable
-        let malformed = try XCTUnwrap("not json".data(using: .utf8))
-        let missingKey = try XCTUnwrap(#"{"error": "rate_limited"}"#.data(using: .utf8))
-        XCTAssertEqual(CloudSTTClient.parseTranscriptionOutcome(malformed, latencyMs: 50), .unavailable)
-        XCTAssertEqual(CloudSTTClient.parseTranscriptionOutcome(missingKey, latencyMs: 50), .unavailable)
     }
 
-    func testCloudSTTTranscribeOutcomeUnavailableWhenUnconfiguredOrTooShort() async {
-        let shortPCM = [Int16](repeating: 100, count: 100)
-        let normalPCM = [Int16](repeating: 100, count: 4_000)
-
-        let noKey = await CloudSTTClient.shared.transcribeOutcome(
-            pcm16k: normalPCM,
-            mode: .openAI,
-            apiKey: ""
-        )
-        XCTAssertEqual(noKey, .unavailable)
-
-        let localMode = await CloudSTTClient.shared.transcribeOutcome(
-            pcm16k: normalPCM,
-            mode: .appleLocal,
-            apiKey: "dummy-key"
-        )
-        XCTAssertEqual(localMode, .unavailable)
-
-        let tooShort = await CloudSTTClient.shared.transcribeOutcome(
-            pcm16k: shortPCM,
-            mode: .groq,
-            apiKey: "dummy-key"
+    func testAppleCommandTranscriberIsUnavailableForTooShortAudio() async {
+        let tooShort = await AppleSpeechCommandTranscriber.transcribeOutcome(
+            pcm16k: [Int16](repeating: 100, count: 100),
+            localeIdentifier: "ja-JP",
+            contextualStrings: ["Benson"]
         )
         XCTAssertEqual(tooShort, .unavailable)
     }
@@ -242,6 +200,36 @@ final class AudioUpgradeTests: XCTestCase {
 
     // MARK: - 6. ParakeetLocalSTT Window-Title Vocabulary & Darian PCM Conversion
 
+    /// The bundled Smart Turn model is exactly the pinned upstream revision.
+    func testBundledSmartTurnModelMatchesThePinnedRevision() throws {
+        let folder = SmartTurnController.repoModelDirectory.deletingLastPathComponent()
+        for rel in SmartTurnController.modelRelativeFiles {
+            XCTAssertTrue(
+                try SmartTurnController.verifyFileSHA256(at: folder.appendingPathComponent(rel), relativePath: rel),
+                "\(rel) must match the pinned SHA-256"
+            )
+        }
+        XCTAssertNotNil(SmartTurnController.modelURL(), "debug builds load the repo copy")
+    }
+
+    /// Smart Turn only ever shortens the wait: on finished-looking commands of five or more words, never
+    /// after a connector word, and never on short utterances ("what is this", "volume up").
+    func testSmartTurnEndpointPolicyOnlyShortensTheWait() {
+        // A confident verdict on a finished five-word command shortens the wait.
+        XCTAssertEqual(SmartTurnController.targetSilenceMs(baseMs: 460, probability: 0.95, partial: "search youtube for lofi beats"), 160)
+        XCTAssertEqual(SmartTurnController.targetSilenceMs(baseMs: 460, probability: 0.6, partial: "search youtube for lofi beats"), 260)
+        // A low verdict never makes Benson wait longer than the text timing.
+        XCTAssertEqual(SmartTurnController.targetSilenceMs(baseMs: 460, probability: 0.1, partial: "find flights to lisbon leaving"), 460)
+        // After "to", "the" or "and" the text timing's long hold always stands.
+        XCTAssertFalse(SmartTurnController.judges(partial: "send a message to sarah and"))
+        XCTAssertEqual(SmartTurnController.targetSilenceMs(baseMs: 2200, probability: 0.99, partial: "send a message to sarah and"), 2200)
+        XCTAssertEqual(SmartTurnController.targetSilenceMs(baseMs: 2200, probability: 0.99, partial: "email the report to my"), 2200)
+        // Under five words the text timing decides alone.
+        XCTAssertFalse(SmartTurnController.judges(partial: "what does that mean"))
+        XCTAssertEqual(SmartTurnController.targetSilenceMs(baseMs: 540, probability: 0.05, partial: "what is this"), 540)
+        XCTAssertEqual(SmartTurnController.targetSilenceMs(baseMs: 300, probability: 0.99, partial: "volume up"), 300)
+    }
+
     func testParakeetWindowTitleVocabularyExtraction() {
         let title = "ZebraProject — WakeAndSTTManager.swift · API HTTP JSON Home Settings Inbox — Kenvero — Brave"
         let terms = ParakeetLocalSTT.extractWindowTitleTerms(from: title)
@@ -270,15 +258,6 @@ final class AudioUpgradeTests: XCTestCase {
         XCTAssertTrue(vocab.contains("WakeAndSTTManager"))
         XCTAssertTrue(vocab.contains("Kenvero"))
 
-        // Cloud context prompt includes window-title extra terms inside the compact limit
-        let prompt = CloudSTTClient.buildContextPrompt(
-            wakeWord: "benson",
-            memorySnippet: nil,
-            frontmostApp: "Cursor",
-            extraTerms: terms
-        )
-        XCTAssertTrue(prompt.contains("WakeAndSTTManager"))
-        XCTAssertTrue(prompt.contains("Kenvero"))
     }
 
     func testDarianInt16LEToFloatPCMBufferAndListeningMeterHook() async throws {
@@ -362,7 +341,7 @@ final class AudioUpgradeTests: XCTestCase {
         )
         // Parakeet / Cloud single-utterance cleanup keeps the full command even with a trailing or misheard leading wake word
         XCTAssertEqual(
-            CloudSTTClient.cleanCloudTranscript(
+            TranscriptHelpers.cleanRefinedTranscript(
                 "Benson, open WhatsApp and message my Dad saying Hi, this is Benson.",
                 wakeWord: "benson",
                 capturedViaWakeWord: true
@@ -370,7 +349,7 @@ final class AudioUpgradeTests: XCTestCase {
             "open WhatsApp and message my Dad saying Hi, this is Benson"
         )
         XCTAssertEqual(
-            CloudSTTClient.cleanCloudTranscript(
+            TranscriptHelpers.cleanRefinedTranscript(
                 "Benson, open WhatsApp and message my friend Benson.",
                 wakeWord: "benson",
                 capturedViaWakeWord: true
@@ -378,7 +357,7 @@ final class AudioUpgradeTests: XCTestCase {
             "open WhatsApp and message my friend Benson"
         )
         XCTAssertEqual(
-            CloudSTTClient.cleanCloudTranscript(
+            TranscriptHelpers.cleanRefinedTranscript(
                 "Benson, open WhatsApp, thanks Benson.",
                 wakeWord: "benson",
                 capturedViaWakeWord: true
@@ -386,7 +365,7 @@ final class AudioUpgradeTests: XCTestCase {
             "open WhatsApp, thanks Benson"
         )
         XCTAssertEqual(
-            CloudSTTClient.cleanCloudTranscript(
+            TranscriptHelpers.cleanRefinedTranscript(
                 "Ansonsten, open WhatsApp and message my Dad saying Hi, this is Benson.",
                 wakeWord: "benson",
                 capturedViaWakeWord: true
@@ -394,7 +373,7 @@ final class AudioUpgradeTests: XCTestCase {
             "Ansonsten, open WhatsApp and message my Dad saying Hi, this is Benson."
         )
         XCTAssertEqual(
-            CloudSTTClient.cleanCloudTranscript(
+            TranscriptHelpers.cleanRefinedTranscript(
                 "open WhatsApp and message my Dad saying Hi, this is Benson.",
                 wakeWord: "benson",
                 capturedViaWakeWord: false
@@ -403,11 +382,11 @@ final class AudioUpgradeTests: XCTestCase {
         )
         // Bare wake word and multi-word custom wake word still behave cleanly
         XCTAssertEqual(
-            CloudSTTClient.cleanCloudTranscript("Hey Benson.", wakeWord: "benson", capturedViaWakeWord: true),
+            TranscriptHelpers.cleanRefinedTranscript("Hey Benson.", wakeWord: "benson", capturedViaWakeWord: true),
             ""
         )
         XCTAssertEqual(
-            CloudSTTClient.cleanCloudTranscript("Hey Eleanor, open YouTube.", wakeWord: "Hey Eleanor", capturedViaWakeWord: true),
+            TranscriptHelpers.cleanRefinedTranscript("Hey Eleanor, open YouTube.", wakeWord: "Hey Eleanor", capturedViaWakeWord: true),
             "open YouTube"
         )
     }

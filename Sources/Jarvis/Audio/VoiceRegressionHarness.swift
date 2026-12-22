@@ -165,6 +165,147 @@ public enum VoiceRegressionHarness {
         )
     }
 
+    // MARK: - Voice hold ("wait", "no" while a task runs)
+
+    public struct HoldOutcome: Equatable, Sendable {
+        public let text: String
+        /// The hold read the words as a correction or answer (Benson would re-plan when the steering note lands).
+        public let redirected: Bool
+        /// How long new actions waited, from the moment the hold started (0 when nothing started one). For a
+        /// correction: until it ended, plus the longest wait for its steering note.
+        public let heldMs: Int
+    }
+
+    /// Replays speech heard during a running task through `VoiceHoldPolicy`, ticking every 100 ms like the
+    /// orchestrator. Speech starts at 0 ms (the voice-activity onset); the first word arrives `firstWordMs` later
+    /// (recognizer delay), later words `gapsMs` apart (or `wordMs`), and the speaker counts as done
+    /// `VoiceHoldPolicy.endOfSpeechSeconds` after the last word. The hold starts on the first word that
+    /// `VoiceHoldPolicy.shouldStartHold` accepts; `holdStartsOnWords: false` replays the old rule, where the
+    /// onset alone started it. `onsetMsAfterCommit`: the speech began this long after a command was committed.
+    public static func replayVoiceHold(
+        _ text: String,
+        gapsMs: [Int] = [],
+        wordMs: Int = 260,
+        firstWordMs: Int = 350,
+        wakeWord: String = "benson",
+        wakeWordRequired: Bool = false,
+        onsetMsAfterCommit: Int? = nil,
+        holdStartsOnWords: Bool = true
+    ) -> HoldOutcome {
+        let words = text.split(whereSeparator: { $0.isWhitespace }).map(String.init)
+        var arrivals: [Int] = []
+        var t = firstWordMs
+        for i in 0..<words.count {
+            arrivals.append(t)
+            t += (i < gapsMs.count ? max(gapsMs[i], 0) : 0) + wordMs
+        }
+        let endMs = Int(VoiceHoldPolicy.endOfSpeechSeconds * 1000)
+        var holdStart: Int? = holdStartsOnWords ? nil : 0
+        var now = 0
+        while now <= 20_000 {
+            let heard = arrivals.filter { $0 <= now }.count
+            let partial = words.prefix(heard).joined(separator: " ")
+            let ended = heard == words.count && heard > 0 && now - arrivals[heard - 1] >= endMs
+            guard let start = holdStart else {
+                if VoiceHoldPolicy.shouldStartHold(heard: partial, onsetMsAfterCommit: onsetMsAfterCommit,
+                                                   wakeWord: wakeWord, wakeWordRequired: wakeWordRequired) {
+                    holdStart = now
+                    continue
+                }
+                // The speech is over and never started a hold: nothing waited.
+                if words.isEmpty || ended { return HoldOutcome(text: text, redirected: false, heldMs: 0) }
+                now += 100
+                continue
+            }
+            let heldMs = now - start
+            switch VoiceHoldPolicy.decide(utterance: partial, heldMs: heldMs, ended: ended || (words.isEmpty && heldMs >= VoiceHoldPolicy.noWordsReleaseMs),
+                                          wakeWord: wakeWord, wakeWordRequired: wakeWordRequired) {
+            case .hold:
+                now += 100
+            case .release:
+                return HoldOutcome(text: text, redirected: false, heldMs: heldMs)
+            case .redirect:
+                return HoldOutcome(text: text, redirected: true, heldMs: heldMs + Int(VoiceHoldPolicy.steeringGraceSeconds * 1000))
+            }
+        }
+        return HoldOutcome(text: text, redirected: false, heldMs: now - (holdStart ?? now))
+    }
+
+    public struct HoldReport: Sendable {
+        /// Speech not meant for Benson (side conversation, mentions of Benson) read as a correction.
+        public let falseRedirects: [String]
+        /// Holds of speech not meant for Benson: median and longest, in ms.
+        public let notForBensonP50Ms: Int
+        public let notForBensonMaxMs: Int
+        public let notForBensonCount: Int
+        /// New commands said mid-task (not corrections): how long they held actions. The steering path still
+        /// picks them up when they end.
+        public let commandsP50Ms: Int
+        public let commandsMaxMs: Int
+        public let commandRedirects: Int
+        public let commandCount: Int
+        /// Sound right after each corpus command that is no request: noise with no words, the command's last
+        /// word heard again, a trailing "please" or "thanks", and noise later in the task. How many held
+        /// actions, for how long in total and at most.
+        public let noiseHolds: Int
+        public let noiseCount: Int
+        public let noiseTotalMs: Int
+        public let noiseMaxMs: Int
+
+        public var summary: String {
+            "voice hold: \(falseRedirects.count)/\(notForBensonCount) false redirects on speech not meant for Benson, "
+                + "held p50 \(notForBensonP50Ms) ms, max \(notForBensonMaxMs) ms; "
+                + "mid-task commands held p50 \(commandsP50Ms) ms, max \(commandsMaxMs) ms (\(commandRedirects)/\(commandCount) read as corrections); "
+                + "noise and command tails held \(noiseHolds)/\(noiseCount), \(noiseTotalMs) ms in all, max \(noiseMaxMs) ms"
+        }
+    }
+
+    /// Sound that is no request, replayed after each corpus command (see `HoldReport.noiseHolds`):
+    /// (text, onset ms after the command was committed).
+    public static func noiseAfterCommands(_ corpus: Corpus) -> [(text: String, onsetMsAfterCommit: Int)] {
+        var cases: [(text: String, onsetMsAfterCommit: Int)] = []
+        for utterance in corpus.utterances {
+            let lastWord = utterance.text.split(whereSeparator: { $0.isWhitespace }).last.map(String.init) ?? ""
+            cases.append(("", 80))
+            cases.append((lastWord, 150))
+            cases.append(("please", 250))
+            cases.append(("thanks", 400))
+            cases.append(("", 2500))
+        }
+        return cases
+    }
+
+    /// False holds on the corpus: side conversation and wake-word mentions should carry on quickly and never
+    /// read as a correction; noise and the tail of the command just given should hold nothing.
+    /// `holdStartsOnWords: false` replays the old rule (a voice-activity onset started the hold).
+    public static func holdReport(_ corpus: Corpus, holdStartsOnWords: Bool = true) -> HoldReport {
+        let notForBenson = corpus.sideConversation + corpus.wakeNegatives.map(\.text)
+        let others = notForBenson.map { replayVoiceHold($0, wakeWord: corpus.wakeWord, holdStartsOnWords: holdStartsOnWords) }
+        let commands = corpus.utterances.map {
+            replayVoiceHold($0.text, gapsMs: $0.gapsMs, wakeWord: corpus.wakeWord, holdStartsOnWords: holdStartsOnWords)
+        }
+        let noise = noiseAfterCommands(corpus).map {
+            replayVoiceHold($0.text, wakeWord: corpus.wakeWord, onsetMsAfterCommit: $0.onsetMsAfterCommit, holdStartsOnWords: holdStartsOnWords)
+        }
+        let otherMs = others.map(\.heldMs).sorted()
+        let commandMs = commands.map(\.heldMs).sorted()
+        let noiseMs = noise.map(\.heldMs)
+        return HoldReport(
+            falseRedirects: others.filter(\.redirected).map(\.text),
+            notForBensonP50Ms: percentile(otherMs, 0.5),
+            notForBensonMaxMs: otherMs.last ?? 0,
+            notForBensonCount: others.count,
+            commandsP50Ms: percentile(commandMs, 0.5),
+            commandsMaxMs: commandMs.last ?? 0,
+            commandRedirects: commands.filter(\.redirected).count,
+            commandCount: commands.count,
+            noiseHolds: noiseMs.filter { $0 > 0 }.count,
+            noiseCount: noise.count,
+            noiseTotalMs: noiseMs.reduce(0, +),
+            noiseMaxMs: noiseMs.max() ?? 0
+        )
+    }
+
     // MARK: - Report
 
     public struct KindStats: Equatable, Sendable {
@@ -590,7 +731,7 @@ public enum VoiceRegressionHarness {
         public var minWakeRecall: Double = 1.0
         public var maxFalseWakes: Int = 0
         public var maxWrongCommands: Int = 0
-        public var minSideConversationDropped: Int = 10
+        public var minSideConversationDropped: Int = 12
         public var maxCommandsWronglyDropped: Int = 0
         /// Kinds where a pause must never end the utterance early.
         public var kindsWithNoEarlyCuts: [String] = ["complete", "deictic", "instant", "thinkingPause"]

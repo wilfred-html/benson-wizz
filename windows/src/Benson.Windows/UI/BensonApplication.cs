@@ -67,7 +67,10 @@ public sealed class BensonApplication : IOverlayHost, IDisposable
     private readonly WpfThreading.DispatcherTimer _updateCheckTimer;
     private readonly AutoUpdater _updater;
     private UpdateQuestionWindow? _updateQuestion;
+    private readonly WpfThreading.DispatcherTimer _siteGuardTimer;
     private WpfThreading.DispatcherTimer? _firstRunTimer;
+    private int _siteGuardBusy;
+    private int _lastGuardFrontPid;
 
     private string _lastLiveBufferKey = string.Empty;
     private bool _lastParakeetShouldLoad;
@@ -107,6 +110,8 @@ public sealed class BensonApplication : IOverlayHost, IDisposable
         _cues = new WindowsSoundCuePlayer(_state);
         _tts = new WindowsDarianTtsPlayer();
         _windowsSpeech = new WindowsSpeechFallbackEngine();
+        // Commands in a language the voice pack does not cover go to Windows Speech when it has that language.
+        try { _state.SystemSpeechLanguages = _windowsSpeech.InstalledLanguages; } catch { }
         _parakeet = new SherpaParakeetStt(_state.AppendLog);
         _parakeet.SetActiveModelChoice(_state.ParakeetModelChoice);
         _silero = new SherpaSileroVad(_state.AppendLog);
@@ -116,7 +121,6 @@ public sealed class BensonApplication : IOverlayHost, IDisposable
 
         _wakeStt = new WakeAndSttController(
             _state,
-            _secrets,
             _capture,
             _earlybird,
             _parakeet,
@@ -166,8 +170,8 @@ public sealed class BensonApplication : IOverlayHost, IDisposable
                 if (!string.IsNullOrEmpty(tabId))
                     _ = _tools.CdpFocusTabAsync(_state.CdpPort, tabId);
             },
-            onResolveConfirmation: (approved, allowSession) =>
-                _safety.ResolveConfirmation(approved, allowSession, p => _state.PendingConfirmation = p, _tts.Stop),
+            onResolveConfirmation: approved =>
+                _safety.ResolveConfirmation(approved, p => _state.PendingConfirmation = p, _tts.Stop),
             onResumeFromPause: () => _orchestrator.ResumeFromUserPause(),
             // Typing happens inside the top bar itself, as on the Mac.
             onSubmitCommand: cmd =>
@@ -205,18 +209,11 @@ public sealed class BensonApplication : IOverlayHost, IDisposable
                 _orchestrator.ClearSession();
                 _state.ShowReply("Started a new session.", autoHideAfter: 2.0, speak: false);
             },
-            onRunCommand: cmd =>
-            {
-                _wakeStt.CancelPendingCaptureForExternalCommand();
-                _orchestrator.HandleUserCommand(cmd, fromOpenSession: false);
-            },
-            onEmergencyStop: () => _orchestrator.EmergencyStop(),
             onDownloadParakeet: () => _ = DownloadParakeetAsync(),
             onRemoveParakeet: () => _ = RemoveParakeetAsync(),
             onDownloadSileroVad: () => _ = DownloadSileroVadAsync(),
             onRefreshPermissions: RefreshPermissionsAndMemory,
             onQuit: RequestQuit,
-            onTryDemo: StartOfflineDemo,
             onRerunSetup: () => ShowOnboardingWindow(startStep: 0),
             audioInputDevices: _audioDevices,
             getMicFailureDetail: () => _wakeStt.LastMicFailureDetail,
@@ -315,6 +312,30 @@ public sealed class BensonApplication : IOverlayHost, IDisposable
                 _updater.Tick();
         };
 
+        // Bank, payment and password manager sites (and sites the user hides): the front browser tab is checked
+        // when a browser comes to the front and about once a second while Benson is awake or working. While one
+        // shows such a site, Privacy Shield hides that browser like a hidden app.
+        SensitiveSiteGuard.Shared.Configure(
+            frontmost: () => _ax.GetFrontmostApp(),
+            readAddress: WindowsBrowserAddressReader.Read,
+            isRunning: pid =>
+            {
+                try
+                {
+                    using var p = Process.GetProcessById(pid);
+                    return !p.HasExited;
+                }
+                catch
+                {
+                    return false;
+                }
+            });
+        _siteGuardTimer = new WpfThreading.DispatcherTimer(WpfThreading.DispatcherPriority.Background, _dispatcher)
+        {
+            Interval = TimeSpan.FromSeconds(1)
+        };
+        _siteGuardTimer.Tick += (_, _) => RefreshSensitiveSites(force: false);
+
         WireEvents();
     }
 
@@ -333,13 +354,10 @@ public sealed class BensonApplication : IOverlayHost, IDisposable
         try { _input.StartHardwareMonitor(); }
         catch (Exception ex) { _state.AppendLog($"Hardware monitor error: {ex.Message}"); }
 
-        OpenAIClient.Shared.UseFastMode = _state.UseOpenAIFastMode;
-        _silero.SetEnabled(_state.UseSileroVad);
-        if (_state.UseSileroVad)
-        {
-            try { _silero.WarmLoadIfCached(); } catch { }
-            _state.IsSileroVadLoaded = _silero.IsReadyForAudioTap;
-        }
+        // Smart speech detection (Silero) is always on.
+        _silero.SetEnabled(true);
+        try { _silero.WarmLoadIfCached(); } catch { }
+        _state.IsSileroVadLoaded = _silero.IsReadyForAudioTap;
 
         RefreshPermissionsAndMemory();
         _hasStarted = true;
@@ -358,14 +376,15 @@ public sealed class BensonApplication : IOverlayHost, IDisposable
         SyncLiveVisionBuffer();
         _memoryPollTimer.Start();
         _updateCheckTimer.Start();
+        _siteGuardTimer.Start();
+        RefreshSensitiveSites(force: true);
         try { LocalScheduler.Shared.CheckDueItemsNow(); } catch { }
 
         bool needsProvider = !_state.HasUsablePrimaryProvider;
         bool needsVoicePack = AppState.NeedsVoicePack(
-            _state.SttMode,
+            _state.NeedsParakeet,
             _state.IsParakeetInstalled,
-            _state.IsSileroVadInstalled,
-            _state.UseSileroVad);
+            _state.IsSileroVadInstalled);
         int? onboardingStep = AppState.AutoPresentOnboardingStep(_state.HasCompletedOnboarding, needsProvider, needsVoicePack);
         if (!_state.HasCompletedOnboarding && !needsProvider && !needsVoicePack)
         {
@@ -389,6 +408,49 @@ public sealed class BensonApplication : IOverlayHost, IDisposable
             _firstRunTimer.Start();
         }
 
+        // Setup does not wait for the voice pack; a download it started finishes in the background.
+        ResumeBackgroundVoicePackIfNeeded();
+    }
+
+    private bool IsVoicePackMissing() => AppState.NeedsVoicePack(
+        _state.NeedsParakeet,
+        _state.IsParakeetInstalled,
+        _state.IsSileroVadInstalled);
+
+    /// <summary>After a relaunch, resumes a voice-pack download that setup started but did not see finish.</summary>
+    private void ResumeBackgroundVoicePackIfNeeded()
+    {
+        if (!_state.HasCompletedOnboarding || !_state.VoicePackPendingFromSetup) return;
+        if (!IsVoicePackMissing())
+        {
+            _state.VoicePackPendingFromSetup = false;
+            return;
+        }
+        _state.AppendLog("Voice pack: resuming the download started during setup");
+        if (!_state.IsSileroVadInstalled) _ = DownloadSileroVadAsync();
+        if (_state.NeedsParakeet && !_state.IsParakeetInstalled) _ = DownloadParakeetAsync();
+    }
+
+    /// <summary>
+    /// Follows a download that setup handed to the background: clears the pending flag once the pack is ready,
+    /// and says so (with a retry) if it stops while setup is closed.
+    /// </summary>
+    private void NoteBackgroundVoicePackResult(bool stoppedWithoutFinishing)
+    {
+        if (!_state.VoicePackPendingFromSetup || !_state.HasCompletedOnboarding) return;
+        if (!IsVoicePackMissing())
+        {
+            _state.VoicePackPendingFromSetup = false;
+            _state.AppendLog("Voice pack ready: voice now uses the more accurate engine");
+            return;
+        }
+        if (!stoppedWithoutFinishing) return;
+        RunOnUiThread(() =>
+        {
+            if (_onboarding is not null) return;
+            _state.ShowReply(VoicePackSetup.DownloadStoppedReply, autoHideAfter: 12, speak: false, actionLabel: "Retry",
+                action: () => _ = DownloadParakeetAsync());
+        });
     }
 
     private void WireEvents()
@@ -403,8 +465,6 @@ public sealed class BensonApplication : IOverlayHost, IDisposable
         // WakeAndSttController hooks & events
         _wakeStt.IsTtsSpeaking = () => _tts.IsSpeaking;
         _wakeStt.StopTtsRequested = _tts.Stop;
-        _wakeStt.GetFrontmostApp = () => _ax.GetFrontmostApp();
-        _wakeStt.GetMemorySnippet = () => _memory.LoadPromptSnippet();
         _wakeStt.LiveDictationAcceptCheck = _ =>
         {
             if (_ax.IsSecureInputEnabled()) return false;
@@ -454,6 +514,8 @@ public sealed class BensonApplication : IOverlayHost, IDisposable
         _input.PushToTalkUp += OnPushToTalkUp;
         _input.UserClickObserved += OnUserClickObserved;
 
+        SensitiveSiteGuard.Shared.HiddenChanged += OnSensitiveSiteHiddenChanged;
+
         // Local watcher, scheduler & OS lifecycle events
         _watcher.TriggeredCommandWithTrust += OnWatcherTriggeredCommandWithTrust;
         LocalScheduler.Shared.ItemFired += OnScheduledItemFired;
@@ -473,8 +535,6 @@ public sealed class BensonApplication : IOverlayHost, IDisposable
 
         _wakeStt.IsTtsSpeaking = null;
         _wakeStt.StopTtsRequested = null;
-        _wakeStt.GetFrontmostApp = null;
-        _wakeStt.GetMemorySnippet = null;
         _wakeStt.LiveDictationAcceptCheck = null;
         _wakeStt.IsOpenMicHeldForMedia = null;
 
@@ -524,7 +584,7 @@ public sealed class BensonApplication : IOverlayHost, IDisposable
     private void OnSteeringNoteReceived(string note, bool fromOpenSession) => _orchestrator.InjectSteeringNote(note, fromOpenSession);
     private void OnVoiceEmergencyStop() => _orchestrator.EmergencyStop();
     private void OnVoiceSleepRequested() => _orchestrator.SleepListening();
-    private void OnVoiceConfirmationResolved(bool approved) => _safety.ResolveConfirmation(approved, allowSession: false, p => _state.PendingConfirmation = p, _tts.Stop);
+    private void OnVoiceConfirmationResolved(bool approved) => _safety.ResolveConfirmation(approved, p => _state.PendingConfirmation = p, _tts.Stop);
     private void OnWakeDetected() => SyncStatusPillNow();
     private void OnSpeculativeTargetDetected(SpeculativeTarget target) => _orchestrator.HandleSpeculativeTarget(target);
     private void OnPerceptionWarmupRequested(string partial) => _orchestrator.WarmTurn1Perception(partial);
@@ -822,7 +882,6 @@ public sealed class BensonApplication : IOverlayHost, IDisposable
                 break;
 
             case nameof(AppState.SelectedAudioInputDeviceId):
-            case nameof(AppState.PreferBuiltInMicOverBluetooth):
                 _wakeStt.ConfigureInputDevice(_state.SelectedAudioInputDeviceId, _state.PreferBuiltInMicOverBluetooth);
                 _wakeStt.ApplyInputDevicePreferenceChange();
                 break;
@@ -836,9 +895,9 @@ public sealed class BensonApplication : IOverlayHost, IDisposable
                 _tray.UpdatePhase(_state.Phase, _state.IsWakeListeningEnabled && !_state.IsListeningPausedForLock, _state.IsSessionAwake);
                 SyncLiveVisionBuffer();
                 SyncParakeetResidency();
+                if (_state.IsSessionAwake) RefreshSensitiveSites(force: true);
                 break;
 
-            case nameof(AppState.EnablePrivacyShield):
             case nameof(AppState.ExcludedPrivacyApps):
             {
                 var excluded = _state.ExcludedAppNameSet();
@@ -849,21 +908,9 @@ public sealed class BensonApplication : IOverlayHost, IDisposable
             }
 
             case nameof(AppState.EnableSystemAudioEar):
-            case nameof(AppState.SystemAudioBufferSeconds):
                 if (!_state.EnableSystemAudioEar)
                     _vision.PurgeSystemAudio();
                 SyncLiveVisionBuffer();
-                break;
-
-            case nameof(AppState.UseSileroVad):
-                _silero.SetEnabled(_state.UseSileroVad);
-                if (_state.UseSileroVad) _silero.WarmLoadIfCached();
-                _state.IsSileroVadInstalled = _silero.IsModelCachedOnDisk;
-                _state.IsSileroVadLoaded = _silero.IsReadyForAudioTap;
-                break;
-
-            case nameof(AppState.UseOpenAIFastMode):
-                OpenAIClient.Shared.UseFastMode = _state.UseOpenAIFastMode;
                 break;
 
             case nameof(AppState.CommandBarHotkey):
@@ -898,7 +945,7 @@ public sealed class BensonApplication : IOverlayHost, IDisposable
                 _state.IsParakeetInstalled = _parakeet.IsModelDownloaded;
                 _state.IsParakeetLoadedInRam = _parakeet.IsLoadedInRam;
                 _lastParakeetShouldLoad = false;
-                _state.AppendLog($"Switched Parakeet model to {choice.ShortName()} ({(_state.IsParakeetInstalled ? "cached" : "not downloaded")})");
+                _state.AppendLog($"Voice pack follows the language: {choice.ShortName()} ({(_state.IsParakeetInstalled ? "cached" : "not downloaded")})");
                 SyncParakeetResidency();
                 break;
             }
@@ -917,7 +964,7 @@ public sealed class BensonApplication : IOverlayHost, IDisposable
             return;
         }
 
-        string key = $"{(_state.EnableSystemAudioEar ? 1 : 0)}|{_state.SystemAudioBufferSeconds}|{(_state.EnablePrivacyShield ? _state.ExcludedPrivacyApps : string.Empty)}";
+        string key = $"{(_state.EnableSystemAudioEar ? 1 : 0)}|{_state.SystemAudioBufferSeconds}|{_state.ExcludedPrivacyApps}";
         if (_lastLiveBufferKey == key) return;
         _lastLiveBufferKey = key;
 
@@ -934,7 +981,7 @@ public sealed class BensonApplication : IOverlayHost, IDisposable
     private void SyncParakeetResidency()
     {
         bool shouldLoad = _state.IsSessionAwake
-                          && _state.SttMode is STTProviderMode.Parakeet or STTProviderMode.Earlybird
+                          && _state.NeedsParakeet
                           && _parakeet.IsModelDownloaded;
         if (shouldLoad == _lastParakeetShouldLoad) return;
         _lastParakeetShouldLoad = shouldLoad;
@@ -965,13 +1012,35 @@ public sealed class BensonApplication : IOverlayHost, IDisposable
         }
     }
 
-    private void StartOfflineDemo()
+    /// <summary>
+    /// Checks the front browser tab for a sensitive site, off the UI thread: when another app comes to the front,
+    /// and about once a second while Benson is awake or working or a browser is hidden.
+    /// </summary>
+    private void RefreshSensitiveSites(bool force)
     {
-        _settings.HideWindow();
-        if (_orchestrator.HasRunningTask)
-            _orchestrator.EmergencyStop();
-        _state.StartOfflineDemo(WpfHelpers.GetPrimaryScreenInfo().PhysicalBounds);
-        SyncStatusPillNow();
+        if (_disposed) return;
+        int frontPid = 0;
+        try { frontPid = _ax.GetFrontmostApp().Pid; } catch { }
+        bool frontChanged = frontPid != _lastGuardFrontPid;
+        _lastGuardFrontPid = frontPid;
+        bool active = _state.IsSessionAwake || _state.Phase != JarvisPhase.Sleeping || SensitiveSiteGuard.Shared.HiddenBrowsers.Count > 0;
+        if (!force && !frontChanged && !active) return;
+        if (Interlocked.Exchange(ref _siteGuardBusy, 1) != 0) return;
+        _ = Task.Run(() =>
+        {
+            try { SensitiveSiteGuard.Shared.Refresh(); }
+            catch { }
+            finally { Interlocked.Exchange(ref _siteGuardBusy, 0); }
+        });
+    }
+
+    private void OnSensitiveSiteHiddenChanged(SensitiveSiteGuard.HiddenBrowser browser, bool hidden)
+    {
+        if (_disposed) return;
+        string kind = browser.Match == SensitiveSiteMatch.BuiltIn ? "a bank or password manager site" : "a site you hide";
+        _state.AppendLog(hidden
+            ? $"Privacy: {browser.AppName} shows {kind}, so Benson leaves that browser alone"
+            : $"Privacy: {browser.AppName} left the hidden site");
     }
 
     private void RefreshPermissionsAndMemory()
@@ -1068,12 +1137,16 @@ public sealed class BensonApplication : IOverlayHost, IDisposable
                 _state.IsParakeetLoadedInRam = _parakeet.IsLoadedInRam;
                 _state.ParakeetStatusNote = ok ? $"{choice.ShortName()} installed ($0 offline)." : $"{choice.ShortName()} download failed.";
                 if (ok) SyncParakeetResidency();
+                NoteBackgroundVoicePackResult(stoppedWithoutFinishing: !ok);
             }
         }
         catch (Exception ex)
         {
             if (!token.IsCancellationRequested && _state.ParakeetModelChoice == choice)
+            {
                 _state.ParakeetStatusNote = $"Download failed: {ex.Message}";
+                NoteBackgroundVoicePackResult(stoppedWithoutFinishing: true);
+            }
         }
         finally
         {
@@ -1114,6 +1187,7 @@ public sealed class BensonApplication : IOverlayHost, IDisposable
             _state.IsSileroVadInstalled = _silero.IsModelCachedOnDisk;
             _state.IsSileroVadLoaded = _silero.IsReadyForAudioTap;
             _state.AppendLog(ok ? "Silero VAD ready." : "Silero VAD download failed.");
+            NoteBackgroundVoicePackResult(stoppedWithoutFinishing: false);
         }
         catch (Exception ex)
         {
@@ -1228,11 +1302,12 @@ public sealed class BensonApplication : IOverlayHost, IDisposable
         try { _memoryPollTimer.Stop(); } catch { }
         try { _drawingWatchTimer.Stop(); } catch { }
         try { _updateCheckTimer.Stop(); _updater.Dispose(); } catch { }
+        try { _siteGuardTimer.Stop(); } catch { }
+        try { SensitiveSiteGuard.Shared.HiddenChanged -= OnSensitiveSiteHiddenChanged; } catch { }
         try { _firstRunTimer?.Stop(); _firstRunTimer = null; } catch { }
         CancelUnlockRetry();
         UnwireEvents();
 
-        try { _state.StopOfflineDemo(); } catch { }
         try { _tts.Stop(); } catch { }
         try { _watcher.StopWatcher(silent: true); } catch { }
         try { _guide.Stop(completed: false); } catch { }

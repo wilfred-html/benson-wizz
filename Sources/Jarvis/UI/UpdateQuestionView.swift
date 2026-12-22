@@ -3,7 +3,7 @@ import SwiftUI
 
 /// "Keep Benson up to date automatically?", in setup and in `UpdateQuestionWindowController`.
 struct UpdateQuestionView: View {
-    let orbSize: CGFloat
+    let markSize: CGFloat
     let onAnswer: (Bool) -> Void
 
     @Environment(\.colorScheme) private var colorScheme
@@ -13,8 +13,14 @@ struct UpdateQuestionView: View {
         VStack(spacing: 0) {
             Spacer(minLength: 0)
 
-            BensonOnboardingOrb(size: orbSize, symbol: "arrow.up", isDark: colorScheme == .dark)
-                .padding(.bottom, orbSize * 0.27)
+            BensonMark(size: markSize, showsPointer: false)
+                .overlay {
+                    Image(systemName: "arrow.up")
+                        .font(.system(size: markSize * 0.39, weight: .bold))
+                        .foregroundStyle(.white)
+                }
+                .accessibilityHidden(true)
+                .padding(.bottom, markSize * 0.27)
 
             Text(UpdateQuestion.text)
                 .font(.system(size: 22, weight: .semibold))
@@ -107,7 +113,7 @@ private struct UpdateQuestionPanelContent: View {
     var body: some View {
         ZStack {
             OnboardingPalette(isDark: colorScheme == .dark).bg.ignoresSafeArea()
-            UpdateQuestionView(orbSize: 62, onAnswer: onAnswer)
+            UpdateQuestionView(markSize: 62, onAnswer: onAnswer)
                 .padding(.horizontal, 26)
                 .padding(.top, 34)
                 .padding(.bottom, 24)

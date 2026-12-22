@@ -13,7 +13,7 @@ Benson does the work on your Mac. Wiz is a [Hermes Agent](https://github.com/Nou
 
 "Stop" on its own and Esc twice stop Benson, not Wiz.
 
-When Wiz needs permission for a command on the server, Benson shows the command and waits for "confirm" or "cancel". It always asks, even with confirmations switched off, and approves that one command only. A background task has nobody to ask, so Hermes refuses such commands there.
+When Wiz needs permission for a command on the server, Benson shows the command and waits for "allow" or "deny". It always asks, even with confirmations switched off, and approves that one command only. A background task has nobody to ask, so Hermes refuses such commands there.
 
 Follow-up questions work, because Hermes keeps this Mac's conversation. If the Mac sleeps or loses its connection, Wiz keeps working and the answer shows after it reconnects. If you quit Benson, ask Wiz for the result.
 

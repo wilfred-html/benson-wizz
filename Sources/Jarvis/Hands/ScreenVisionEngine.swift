@@ -120,6 +120,8 @@ public struct CapturedFrame: Sendable {
     public let cursorInImage: CGPoint?
     /// Previous click point marked with a red crosshair on retry frames so the LLM can self-correct misses.
     public let retryMarkerInImage: CGPoint?
+    /// Milliseconds spent in Vision OCR / Privacy redaction during capture (0 on cached/skipped OCR).
+    public let ocrRedactMs: Int
 
     public init(
         jpegData: Data,
@@ -131,6 +133,7 @@ public struct CapturedFrame: Sendable {
         redactedCount: Int,
         cursorInImage: CGPoint?,
         retryMarkerInImage: CGPoint? = nil,
+        ocrRedactMs: Int = 0,
         id: UUID = UUID()
     ) {
         self.id = id
@@ -143,6 +146,7 @@ public struct CapturedFrame: Sendable {
         self.redactedCount = redactedCount
         self.cursorInImage = cursorInImage
         self.retryMarkerInImage = retryMarkerInImage
+        self.ocrRedactMs = ocrRedactMs
     }
 
     public func toLogicalPoint(imageX: Double, imageY: Double) -> CGPoint {
@@ -183,20 +187,44 @@ public struct CapturedFrame: Sendable {
         guard encodedSize.width > 0, encodedSize.height > 0 else {
             return toLogicalPoint(imageX: modelX, imageY: modelY)
         }
+        let rawPoint: CGPoint
         switch space {
         case .normalized1000:
-            return toLogicalPoint(
-                imageX: (modelX / 1000.0) * Double(encodedSize.width),
-                imageY: (modelY / 1000.0) * Double(encodedSize.height)
-            )
+            // Coordinate-space sanity guard: if a model mistakenly outputs raw pixels exceeding 1000 on a wider image,
+            // fall back to pixel mapping instead of mapping far off-screen.
+            if (modelX > 1005.0 && Double(encodedSize.width) > 1005.0)
+                || (modelY > 1005.0 && Double(encodedSize.height) > 1005.0) {
+                rawPoint = toLogicalPoint(imageX: modelX, imageY: modelY)
+            } else {
+                rawPoint = toLogicalPoint(
+                    imageX: (modelX / 1000.0) * Double(encodedSize.width),
+                    imageY: (modelY / 1000.0) * Double(encodedSize.height)
+                )
+            }
         case .normalized1:
-            return toLogicalPoint(
-                imageX: modelX * Double(encodedSize.width),
-                imageY: modelY * Double(encodedSize.height)
-            )
+            // Sanity guard: recover gracefully if model returned 0-1000 or pixel coordinates instead of 0.0-1.0.
+            if modelX > 1.5 || modelY > 1.5 {
+                if modelX <= 1005.0 && modelY <= 1005.0 {
+                    rawPoint = toLogicalPoint(
+                        imageX: (modelX / 1000.0) * Double(encodedSize.width),
+                        imageY: (modelY / 1000.0) * Double(encodedSize.height)
+                    )
+                } else {
+                    rawPoint = toLogicalPoint(imageX: modelX, imageY: modelY)
+                }
+            } else {
+                rawPoint = toLogicalPoint(
+                    imageX: modelX * Double(encodedSize.width),
+                    imageY: modelY * Double(encodedSize.height)
+                )
+            }
         case .auto, .pixels:
-            return toLogicalPoint(imageX: modelX, imageY: modelY)
+            rawPoint = toLogicalPoint(imageX: modelX, imageY: modelY)
         }
+        guard logicalBounds.width > 0, logicalBounds.height > 0 else { return rawPoint }
+        let clampedX = min(max(rawPoint.x, logicalBounds.minX), logicalBounds.maxX - 1)
+        let clampedY = min(max(rawPoint.y, logicalBounds.minY), logicalBounds.maxY - 1)
+        return CGPoint(x: clampedX, y: clampedY)
     }
 
     public func toModelPoint(imagePoint: CGPoint, space: ModelCoordinateSpace) -> CGPoint {
@@ -259,8 +287,9 @@ private struct SampleBufferBox: @unchecked Sendable {
 
 /// Live `SCStream` screen-output event delivered from `LiveRingStreamOutput`.
 private enum LiveStreamEvent: @unchecked Sendable {
-    /// Complete frame with optional normalized top-left dirty-rect union (`nil` forces full-frame OCR).
-    case complete(CVPixelBuffer, dirtyNormalizedTopLeft: CGRect?)
+    /// Complete frame with optional normalized top-left dirty-rect union (`nil` forces full-frame OCR), the
+    /// individual normalized dirty rects (for the settle detector) and how long ago the frame was shown.
+    case complete(CVPixelBuffer, dirtyNormalizedTopLeft: CGRect?, dirtyRects: [CGRect]?, ageSeconds: Double)
     /// Compositor confirmed no pixel changes since the prior frame.
     case idle
     /// Stream temporarily/permanently has no valid frame (`.suspended`, `.stopped`, `.blank`).
@@ -388,6 +417,54 @@ private final class LiveRingStreamOutput: NSObject, SCStreamOutput, SCStreamDele
         return clamped
     }
 
+    /// Each dirty rect normalized to the frame (top-left origin), or nil when one cannot be placed.
+    static func extractNormalizedDirtyRects(
+        from attachment: [SCStreamFrameInfo: Any]?,
+        pixelBuffer: CVPixelBuffer,
+        maxRects: Int = 24
+    ) -> [CGRect]? {
+        guard let rawRects = attachment?[.dirtyRects] as? [Any], !rawRects.isEmpty, rawRects.count <= maxRects else {
+            return nil
+        }
+        let pbW = CGFloat(CVPixelBufferGetWidth(pixelBuffer))
+        let pbH = CGFloat(CVPixelBufferGetHeight(pixelBuffer))
+        guard pbW >= 8, pbH >= 8 else { return nil }
+        let contentRect = decodeCGRect(attachment?[.contentRect])
+        let scaleFactor = CGFloat((attachment?[.scaleFactor] as? NSNumber)?.doubleValue ?? 0)
+        var out: [CGRect] = []
+        for item in rawRects {
+            guard let r = decodeCGRect(item),
+                  r.origin.x.isFinite, r.origin.y.isFinite, r.width.isFinite, r.height.isFinite else { return nil }
+            guard r.width > 0, r.height > 0 else { continue }
+            if r.minX >= -2 && r.minY >= -2 && r.maxX <= pbW + 2 && r.maxY <= pbH + 2 {
+                out.append(CGRect(x: r.minX / pbW, y: r.minY / pbH, width: r.width / pbW, height: r.height / pbH))
+            } else if let cr = contentRect, scaleFactor > 1.0, cr.width > 8, cr.height > 8,
+                      r.minX >= -4, r.minY >= -4,
+                      r.maxX <= cr.width * scaleFactor + 4, r.maxY <= cr.height * scaleFactor + 4 {
+                let bw = cr.width * scaleFactor
+                let bh = cr.height * scaleFactor
+                out.append(CGRect(x: r.minX / bw, y: r.minY / bh, width: r.width / bw, height: r.height / bh))
+            } else {
+                return nil
+            }
+        }
+        return out
+    }
+
+    private static let machSecondsPerTick: Double = {
+        var info = mach_timebase_info_data_t()
+        mach_timebase_info(&info)
+        return info.denom > 0 ? Double(info.numer) / Double(info.denom) / 1_000_000_000 : 1e-9
+    }()
+
+    /// How long ago the frame was shown on the display, from its `displayTime` (0 when unknown).
+    static func frameAgeSeconds(from attachment: [SCStreamFrameInfo: Any]?) -> Double {
+        guard let shown = (attachment?[.displayTime] as? NSNumber)?.uint64Value, shown > 0 else { return 0 }
+        let now = mach_absolute_time()
+        guard now > shown else { return 0 }
+        return min(0.5, Double(now - shown) * machSecondsPerTick)
+    }
+
     func stream(_ stream: SCStream, didOutputSampleBuffer sampleBuffer: CMSampleBuffer, of type: SCStreamOutputType) {
         guard CMSampleBufferIsValid(sampleBuffer) else { return }
         if type == .audio {
@@ -416,7 +493,8 @@ private final class LiveRingStreamOutput: NSObject, SCStreamOutput, SCStreamDele
         }
         guard let pixelBuffer = CMSampleBufferGetImageBuffer(sampleBuffer) else { return }
         let dirty = Self.extractNormalizedDirtyRect(from: firstAttachment, pixelBuffer: pixelBuffer)
-        onEvent(.complete(pixelBuffer, dirtyNormalizedTopLeft: dirty))
+        let rects = Self.extractNormalizedDirtyRects(from: firstAttachment, pixelBuffer: pixelBuffer)
+        onEvent(.complete(pixelBuffer, dirtyNormalizedTopLeft: dirty, dirtyRects: rects, ageSeconds: Self.frameAgeSeconds(from: firstAttachment)))
     }
 
     func stream(_ stream: SCStream, didStopWithError error: Error) {
@@ -454,6 +532,11 @@ public final class ScreenVisionEngine: @unchecked Sendable {
     private var isActingHighFPS = false
     private var settleHighFPSCount = 0
     private var currentStreamHighFPS = false
+    private var isPreMaterializing = false
+    /// Changed frames are prepared (OCR for the privacy mask) in the background only while Benson is listening,
+    /// thinking or acting (`ScreenCaptureResidency`); never while idle or dormant.
+    private var backgroundPreparationEnabled = false
+    private let preMaterializeQueue = DispatchQueue(label: "com.jarvis.screencapture.prematerialize", qos: .utility)
     private var latestRaw: RawBufferedFrame?
     private var latestMaterialized: MaterializedFrame?
     private var lastCapturedCache: CachedCaptureImage?
@@ -470,10 +553,55 @@ public final class ScreenVisionEngine: @unchecked Sendable {
     private var pendingDirtyNormalizedTopLeft: CGRect? = nil
     private var pendingDirtyRequiresFullOCR: Bool = false
     private var frameWaiters: [UUID: CheckedContinuation<Void, Never>] = [:]
+    private var frameListeners: [UUID: @Sendable (LiveFrameChange) -> Void] = [:]
     private var workspaceObservers: [NSObjectProtocol] = []
 
+    /// Also changes when a browser is hidden or shown again for the site it shows, so a frame taken before never
+    /// matches after.
     private static func excludedAppsCacheKey(privacyShieldEnabled: Bool, excludedAppNames: Set<String>) -> String {
         "\(privacyShieldEnabled ? 1 : 0)|" + excludedAppNames.sorted().joined(separator: ",")
+            + "|s\(SensitiveSiteGuard.shared.generation)"
+    }
+
+    /// A browser was hidden (or shown again) because of the site in its front tab: drop every frame taken
+    /// before, so no picture of that page is reused, and rebuild the live filter around it.
+    public func privacyFilterChanged() {
+        let hasStream: Bool = lock.withLock {
+            let now = CFAbsoluteTimeGetCurrent()
+            latestRaw = nil
+            latestMaterialized = nil
+            lastCapturedCache = nil
+            ocrSnapshotCache.removeAll(keepingCapacity: false)
+            screenHistoryRing.removeAll(keepingCapacity: false)
+            lastHistoryRecordedAt = nil
+            lastHistoryDHash = nil
+            latestRawHash = 0
+            awaitingPostActionSince = now
+            minValidFrameTime = now
+            lastFrameConfirmedUnchanged = false
+            pendingDirtyNormalizedTopLeft = nil
+            pendingDirtyRequiresFullOCR = false
+            liveExcludedKey = Self.excludedAppsCacheKey(privacyShieldEnabled: livePrivacyEnabled, excludedAppNames: liveExcludedApps)
+            return liveStream != nil
+        }
+        guard hasStream else { return }
+        Task.detached(priority: .userInitiated) { [weak self] in
+            guard let self else { return }
+            await self.refreshLiveFilter()
+            // Frames that arrived before the new filter took effect may still show the page.
+            self.lock.withLock {
+                self.screenHistoryRing.removeAll(keepingCapacity: false)
+                self.lastHistoryRecordedAt = nil
+                self.lastHistoryDHash = nil
+                self.ocrSnapshotCache.removeAll(keepingCapacity: false)
+            }
+        }
+    }
+
+    /// True while the live screen buffer runs: while Benson is awake, and for a few minutes after it sleeps so the
+    /// next command does not wait for a cold start (see `JarvisAppDelegate`).
+    public var isLiveBufferRunning: Bool {
+        lock.withLock { liveStream != nil || isBufferStarting }
     }
 
     /// True when the most recent live `SCStream` event confirmed no pixel changes (`.idle`) on a healthy stream.
@@ -654,6 +782,19 @@ public final class ScreenVisionEngine: @unchecked Sendable {
         }
     }
 
+    /// Whether changed frames are prepared in the background (see `backgroundPreparationEnabled`). Turning it on
+    /// prepares the latest frame at once.
+    public func setBackgroundFramePreparation(_ enabled: Bool) {
+        let changed: Bool = lock.withLock {
+            let was = backgroundPreparationEnabled
+            backgroundPreparationEnabled = enabled
+            return enabled && !was
+        }
+        if changed {
+            scheduleBackgroundPreMaterializeIfEligible()
+        }
+    }
+
     /// C9: Read RAM-only 16 kHz mono Int16 Mac system audio circular buffer strictly on explicit user request.
     public func snapshotSystemAudio(lastSeconds: Int? = nil) -> [Int16] {
         systemAudioBuffer.snapshot(lastSeconds: lastSeconds)
@@ -697,6 +838,29 @@ public final class ScreenVisionEngine: @unchecked Sendable {
         }
     }
 
+    /// Called with every frame of the live stream (changed or idle), off the main thread. Keep it cheap.
+    @discardableResult
+    public func addFrameListener(_ listener: @escaping @Sendable (LiveFrameChange) -> Void) -> UUID {
+        let id = UUID()
+        lock.withLock { frameListeners[id] = listener }
+        return id
+    }
+
+    public func removeFrameListener(_ id: UUID) {
+        lock.withLock { _ = frameListeners.removeValue(forKey: id) }
+    }
+
+    /// Whether the live stream is delivering frames, and the display it shows (global points).
+    public func liveStreamStatus() -> (running: Bool, bounds: CGRect) {
+        lock.withLock {
+            (liveStream != nil && !isStreamSuspended && !isRetargetingDisplay, liveDisplayBounds)
+        }
+    }
+
+    /// The settle detector's 12 fps boost while it waits (paired calls).
+    public func beginSettleBoost() { beginSettleHighFPS() }
+    public func endSettleBoost() { endSettleHighFPS() }
+
     private func beginSettleHighFPS() {
         let shouldUpdate: Bool = lock.withLock {
             settleHighFPSCount += 1
@@ -730,7 +894,8 @@ public final class ScreenVisionEngine: @unchecked Sendable {
         config.height = sz.height
         config.minimumFrameInterval = highFPS ? CMTime(value: 1, timescale: 12) : CMTime(value: 1, timescale: 2)
         config.queueDepth = 3
-        config.showsCursor = true
+        // Capture without the OS cursor so cursor motion never corrupts ROI hashes or settles.
+        config.showsCursor = false
         config.scalesToFit = true
         config.pixelFormat = kCVPixelFormatType_32BGRA
         config.colorSpaceName = CGColorSpace.sRGB
@@ -1296,8 +1461,21 @@ public final class ScreenVisionEngine: @unchecked Sendable {
     private func handleLiveStreamEvent(_ event: LiveStreamEvent) {
         let now = CFAbsoluteTimeGetCurrent()
         switch event {
-        case .complete(let pixelBuffer, let dirtyNormalizedTopLeft):
+        case .complete(let pixelBuffer, let dirtyNormalizedTopLeft, let dirtyRects, let ageSeconds):
             let hash = Self.computeDHash(pixelBuffer: pixelBuffer)
+            let (listeners, bounds): ([@Sendable (LiveFrameChange) -> Void], CGRect) = lock.withLock {
+                (Array(frameListeners.values), liveDisplayBounds)
+            }
+            if !listeners.isEmpty {
+                let global: [CGRect]? = bounds.isEmpty ? nil : dirtyRects.map { rs in
+                    rs.map { r in
+                        CGRect(x: bounds.minX + r.minX * bounds.width, y: bounds.minY + r.minY * bounds.height,
+                               width: r.width * bounds.width, height: r.height * bounds.height)
+                    }
+                }
+                let change = LiveFrameChange(uptime: ProcessInfo.processInfo.systemUptime - ageSeconds, changedRects: global, isIdle: false)
+                for l in listeners { l(change) }
+            }
             let historyToCapture: String? = lock.withLock { () -> String? in
                 isStreamSuspended = false
                 lastFrameConfirmedUnchanged = false
@@ -1353,8 +1531,14 @@ public final class ScreenVisionEngine: @unchecked Sendable {
                 }
             }
             notifyFrameWaiters()
+            scheduleBackgroundPreMaterializeIfEligible()
 
         case .idle:
+            let idleListeners: [@Sendable (LiveFrameChange) -> Void] = lock.withLock { Array(frameListeners.values) }
+            if !idleListeners.isEmpty {
+                let change = LiveFrameChange(uptime: ProcessInfo.processInfo.systemUptime, changedRects: [], isIdle: true)
+                for l in idleListeners { l(change) }
+            }
             lock.withLock {
                 isStreamSuspended = false
                 lastFrameConfirmedUnchanged = true
@@ -1520,6 +1704,106 @@ public final class ScreenVisionEngine: @unchecked Sendable {
         return (redacted.image, redacted.redactedCount, merged)
     }
 
+    /// Background pre-materialization & redaction of dirty `SCStream` frames so `captureActiveContext` hits
+    /// a ready redacted frame in ~2–5 ms instead of blocking 150–350 ms synchronously on Vision OCR.
+    /// Privacy Shield Vision OCR is NEVER skipped when `privacyShieldEnabled == true`.
+    private func scheduleBackgroundPreMaterializeIfEligible() {
+        let work: (raw: RawBufferedFrame, prevMat: MaterializedFrame?, dirty: CGRect?, requiresFull: Bool, privacyOn: Bool)? = lock.withLock {
+            guard liveStream != nil, !isStreamSuspended, !isRetargetingDisplay,
+                  backgroundPreparationEnabled,
+                  !isPreMaterializing,
+                  let raw = latestRaw else {
+                return nil
+            }
+            if let existing = latestMaterialized,
+               existing.rawFrameSeq == raw.rawFrameSeq,
+               existing.privacyEnabled == livePrivacyEnabled,
+               existing.excludedAppsKey == raw.excludedAppsKey {
+                return nil
+            }
+            isPreMaterializing = true
+            return (raw, latestMaterialized, pendingDirtyNormalizedTopLeft, pendingDirtyRequiresFullOCR, livePrivacyEnabled)
+        }
+        guard let work else { return }
+
+        preMaterializeQueue.async { [weak self] in
+            guard let self else { return }
+            defer { self.lock.withLock { self.isPreMaterializing = false } }
+
+            var cgOut: CGImage?
+            guard VTCreateCGImageFromCVPixelBuffer(work.raw.pixelBuffer, options: nil, imageOut: &cgOut) == noErr,
+                  let rawCG = cgOut else {
+                return
+            }
+            let baseImage: CGImage
+            let redactedCount: Int
+            let observations: [VNRecognizedTextObservation]?
+            if work.privacyOn {
+                if let prevMat = work.prevMat,
+                   prevMat.privacyEnabled == true,
+                   prevMat.excludedAppsKey == work.raw.excludedAppsKey,
+                   prevMat.logicalBounds == work.raw.logicalBounds,
+                   let prevObs = prevMat.ocrObservations,
+                   !work.requiresFull,
+                   let dirty = work.dirty,
+                   let roiRes = Self.redactWithDirtyROI(rawCG: rawCG, previousObservations: prevObs, dirtyTopLeft: dirty) {
+                    baseImage = roiRes.image
+                    redactedCount = roiRes.redactedCount
+                    observations = roiRes.observations
+                } else {
+                    let res = PrivacyRedactor.redactImageWithObservations(rawCG)
+                    baseImage = res.image
+                    redactedCount = res.redactedCount
+                    observations = res.observations
+                }
+            } else {
+                baseImage = rawCG
+                redactedCount = 0
+                observations = nil
+            }
+            let mat = MaterializedFrame(
+                cgImage: baseImage,
+                jpegData: nil,
+                jpegQuality: ScreenshotPolicy.standardJPEGQuality,
+                scaledJPEG: nil,
+                ocrObservations: observations,
+                logicalBounds: work.raw.logicalBounds,
+                encodedSize: CGSize(width: rawCG.width, height: rawCG.height),
+                dHash: work.raw.dHash,
+                redactedCount: redactedCount,
+                capturedAt: work.raw.capturedAt,
+                privacyEnabled: work.privacyOn,
+                excludedAppsKey: work.raw.excludedAppsKey,
+                rawFrameSeq: work.raw.rawFrameSeq
+            )
+            self.lock.withLock {
+                if self.rawFrameSeq == work.raw.rawFrameSeq
+                    && !self.isStreamSuspended
+                    && self.liveExcludedKey == work.raw.excludedAppsKey {
+                    self.latestMaterialized = mat
+                    self.pendingDirtyNormalizedTopLeft = nil
+                    self.pendingDirtyRequiresFullOCR = false
+                }
+            }
+        }
+    }
+
+    /// Retains full-display Vision observations when a cropped window bounds matches the full display
+    /// (avoiding discarding cached observations as `nil` on near-fullscreen window crops).
+    private static func filterObservations(
+        _ observations: [VNRecognizedTextObservation]?,
+        inFullBounds fullBounds: CGRect,
+        overlappingCrop cropBounds: CGRect
+    ) -> [VNRecognizedTextObservation]? {
+        guard let observations, !observations.isEmpty, fullBounds.width > 0, fullBounds.height > 0 else { return nil }
+        let xErr = abs(cropBounds.minX - fullBounds.minX) + abs(cropBounds.maxX - fullBounds.maxX)
+        let yErr = abs(cropBounds.minY - fullBounds.minY) + abs(cropBounds.maxY - fullBounds.maxY)
+        if xErr <= 8 && yErr <= 8 {
+            return observations
+        }
+        return nil
+    }
+
     // MARK: - Capture Context (Lazy Zero-Copy Ring-Buffer Fast-Path + 1:1 Retina Crop + Cold Fallback)
 
     /// Capture either the active display (lazy zero-copy ring-buffer hit when warm!), an active window crop,
@@ -1538,7 +1822,7 @@ public final class ScreenVisionEngine: @unchecked Sendable {
         excludedAppNames: Set<String> = [],
         secureFieldGlobalRects: [CGRect] = [],
         maxWidth: Int = 1280,
-        jpegQuality: CGFloat = 0.65
+        jpegQuality: CGFloat = ScreenshotPolicy.standardJPEGQuality
     ) async throws -> CapturedFrame {
         let clock = ContinuousClock()
         let start = clock.now
@@ -1549,6 +1833,24 @@ public final class ScreenVisionEngine: @unchecked Sendable {
             }
             return cursorGlobalPoint
         }()
+
+        // Brief (~80 ms) ring-buffer frame grace wait right after `invalidateBufferedFrame()` so a fresh 12 FPS
+        // live frame lands cleanly instead of falling back to a ~180 ms cold `SCScreenshotManager` capture!
+        if retinaCropCenter == nil && maxWidth <= Self.liveRingMaxWidth {
+            let graceWait: (seq: UInt64, idleSeq: UInt64)? = lock.withLock {
+                guard liveStream != nil, !isStreamSuspended, !isRetargetingDisplay, awaitingPostActionSince != nil else {
+                    return nil
+                }
+                return (rawFrameSeq, idleEventSeq)
+            }
+            if let graceWait {
+                await waitForNextStreamEvent(
+                    afterSeq: graceWait.seq,
+                    afterIdleSeq: graceWait.idleSeq,
+                    timeoutNs: 80_000_000
+                )
+            }
+        }
 
         // Fast-Path: Lazy on-demand materialization from zero-copy CVPixelBuffer ring buffer using stream-health
         // validity (instead of wall-clock TTL), dirty-rect padded ROI OCR when < 25% changed, optional in-memory
@@ -1604,6 +1906,7 @@ public final class ScreenVisionEngine: @unchecked Sendable {
                     var cachedJPEG: Data? = matReusable.flatMap { abs($0.jpegQuality - jpegQuality) < 0.01 ? $0.jpegData : nil }
                     var cachedScaledJPEG: (maxWidth: Int, quality: CGFloat, data: Data)? = matReusable?.scaledJPEG
                     var observations: [VNRecognizedTextObservation]? = nil
+                    var ocrMs = 0
                     let wasCacheHit: Bool
 
                     if let m = matReusable {
@@ -1618,6 +1921,7 @@ public final class ScreenVisionEngine: @unchecked Sendable {
                         if VTCreateCGImageFromCVPixelBuffer(raw.pixelBuffer, options: nil, imageOut: &cgOut) == noErr,
                            let rawCG = cgOut {
                             if privacyShieldEnabled {
+                                let ocrStart = clock.now
                                 if let prevMat = snapshot.mat,
                                    prevMat.privacyEnabled == true,
                                    prevMat.excludedAppsKey == excludedKey,
@@ -1635,6 +1939,8 @@ public final class ScreenVisionEngine: @unchecked Sendable {
                                     baseRedactedCount = res.redactedCount
                                     observations = res.observations
                                 }
+                                let ocrElapsed = ocrStart.duration(to: clock.now)
+                                ocrMs = Int(Double(ocrElapsed.components.seconds) * 1000.0 + Double(ocrElapsed.components.attoseconds) / 1e15)
                             } else {
                                 baseImage = rawCG
                                 baseRedactedCount = 0
@@ -1718,7 +2024,8 @@ public final class ScreenVisionEngine: @unchecked Sendable {
                                     : encodeBaseCG
                                 if let finalJPEG = Self.encodeJPEG(finalImage, quality: jpegQuality) {
                                     let cropDHash = Self.computeDHash(croppedCG)
-                                    recordOCRSnapshot(frameID: frameID, cgImage: croppedCG, logicalBounds: exactBounds, observations: nil, dHash: cropDHash)
+                                    let cropObs = Self.filterObservations(observations, inFullBounds: raw.logicalBounds, overlappingCrop: exactBounds)
+                                    recordOCRSnapshot(frameID: frameID, cgImage: croppedCG, logicalBounds: exactBounds, observations: cropObs, dHash: cropDHash)
                                     var cursorInImage: CGPoint? = nil
                                     if let cursor = cursorGlobalPoint, exactBounds.contains(cursor), exactBounds.width > 0, exactBounds.height > 0 {
                                         cursorInImage = CGPoint(
@@ -1739,6 +2046,7 @@ public final class ScreenVisionEngine: @unchecked Sendable {
                                         redactedCount: baseRedactedCount + extraBoxes.count,
                                         cursorInImage: cursorInImage,
                                         retryMarkerInImage: retryMarkerInImage,
+                                        ocrRedactMs: ocrMs,
                                         id: frameID
                                     )
                                 }
@@ -2051,7 +2359,7 @@ public final class ScreenVisionEngine: @unchecked Sendable {
                 config.ignoreShadowsSingleWindow = true
             }
         }
-        config.showsCursor = true
+        config.showsCursor = false
         config.scalesToFit = true
         config.colorSpaceName = CGColorSpace.sRGB
 
@@ -2974,8 +3282,10 @@ public final class ScreenVisionEngine: @unchecked Sendable {
         let bounds = display.frame
         let filter = SCContentFilter(display: display, excludingApplications: blockedApps, exceptingWindows: [])
         let config = SCStreamConfiguration()
-        config.width = Int(bounds.width)
-        config.height = Int(bounds.height)
+        // Use 2x Retina resolution for accurate OCR fallback so tiny UI labels stay crisp instead of 1x blurry.
+        let scale: CGFloat = allowAccurateFallback ? 2.0 : 1.0
+        config.width = min(Int((bounds.width * scale).rounded()), 3840)
+        config.height = min(Int((bounds.height * scale).rounded()), 2400)
         config.showsCursor = false
         config.colorSpaceName = CGColorSpace.sRGB
 
@@ -3543,12 +3853,66 @@ public final class ScreenVisionEngine: @unchecked Sendable {
         return computeDHash(cropped)
     }
 
+    /// Monotonic sequence number of the latest `SCStream` frame (0 before any frame arrives).
+    public func currentRawFrameSeq() -> UInt64 {
+        lock.withLock { rawFrameSeq }
+    }
+
+    /// Zero-cold-capture live ring-buffer CGImage for the local click model (`LocalClickLayer`),
+    /// returning nil if the live stream is stopped, suspended, on another monitor, or has mismatched privacy filter.
+    public func snapshotLiveRingCGImage(
+        containing hint: CGPoint?,
+        privacyShieldEnabled: Bool,
+        excludedAppNames: Set<String>
+    ) -> (image: CGImage, frame: CGRect)? {
+        let excludedKey = Self.excludedAppsCacheKey(privacyShieldEnabled: privacyShieldEnabled, excludedAppNames: excludedAppNames)
+        let snap: (healthy: Bool, bounds: CGRect, raw: RawBufferedFrame?, mat: MaterializedFrame?, seq: UInt64) = lock.withLock {
+            let ok = (liveStream != nil) && !isStreamSuspended && !isRetargetingDisplay && (awaitingPostActionSince == nil)
+            return (ok, liveDisplayBounds, latestRaw, latestMaterialized, rawFrameSeq)
+        }
+        guard snap.healthy, !snap.bounds.isEmpty else { return nil }
+        if let hint, !snap.bounds.contains(hint) { return nil }
+        if let mat = snap.mat,
+           mat.rawFrameSeq == snap.seq,
+           mat.privacyEnabled == privacyShieldEnabled,
+           mat.excludedAppsKey == excludedKey,
+           mat.logicalBounds == snap.bounds {
+            return (mat.cgImage, mat.logicalBounds)
+        }
+        if let raw = snap.raw,
+           raw.excludedAppsKey == excludedKey,
+           raw.logicalBounds == snap.bounds {
+            var cgOut: CGImage?
+            if VTCreateCGImageFromCVPixelBuffer(raw.pixelBuffer, options: nil, imageOut: &cgOut) == noErr,
+               let cg = cgOut {
+                return (cg, raw.logicalBounds)
+            }
+        }
+        return nil
+    }
+
+    /// Pure guard deciding whether a post-action ROI comparison has a genuinely newer frame.
+    /// Returns false when `afterSeq` was recorded before an action and no newer frame has arrived yet.
+    public static func isFreshFrame(currentSeq: UInt64, afterSeq: UInt64?) -> Bool {
+        guard let afterSeq else { return true }
+        return currentSeq > afterSeq
+    }
+
     /// C4: Instant (<20 µs) local 160×160 ROI dHash around a global top-left point using the live `SCStream` ring buffer.
-    public func currentROIDHash(at globalPoint: CGPoint, roiLogicalSize: CGFloat = 160) -> UInt64? {
-        let snap: (raw: RawBufferedFrame?, cache: CachedCaptureImage?) = lock.withLock {
-            (latestRaw, lastCapturedCache)
+    /// Pass `afterSeq` (captured before an action) to guarantee stale pre-action frames return `nil` instead of falsely
+    /// matching themselves as "unchanged".
+    public func currentROIDHash(
+        at globalPoint: CGPoint,
+        roiLogicalSize: CGFloat = 160,
+        afterSeq: UInt64? = nil
+    ) -> UInt64? {
+        let snap: (raw: RawBufferedFrame?, cache: CachedCaptureImage?, seq: UInt64) = lock.withLock {
+            (latestRaw, lastCapturedCache, rawFrameSeq)
         }
         if let raw = snap.raw, !raw.logicalBounds.isEmpty, raw.logicalBounds.contains(globalPoint) {
+            guard Self.isFreshFrame(currentSeq: raw.rawFrameSeq, afterSeq: afterSeq) else {
+                return nil
+            }
             let pw = CGFloat(CVPixelBufferGetWidth(raw.pixelBuffer))
             let ph = CGFloat(CVPixelBufferGetHeight(raw.pixelBuffer))
             let sx = pw / raw.logicalBounds.width
@@ -3559,6 +3923,10 @@ public final class ScreenVisionEngine: @unchecked Sendable {
             )
             let roiPx = CGSize(width: roiLogicalSize * sx, height: roiLogicalSize * sy)
             return Self.computeROIDHash(pixelBuffer: raw.pixelBuffer, centerPixelTopLeft: centerPx, roiPixelSize: roiPx)
+        }
+        if afterSeq != nil {
+            // Do not fall back to a stale cached capture image when caller demanded a fresh post-action frame.
+            return nil
         }
         if let cache = snap.cache, !cache.logicalBounds.isEmpty, cache.logicalBounds.contains(globalPoint) {
             let sx = cache.encodedSize.width / cache.logicalBounds.width

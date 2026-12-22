@@ -960,6 +960,58 @@ internal sealed class LinuxAccessibilityEngine : IAccessibilityEngine, IDisposab
         return list;
     }
 
+    /// <summary>
+    /// The address of the page in the front window of browser <paramref name="app"/>, for
+    /// <see cref="SensitiveSiteGuard"/>: the "DocURL" (Firefox) or "URI" (Chromium) attribute of the window's web
+    /// document over AT-SPI. Reads only the address, never the page. Unknown when AT-SPI cannot tell.
+    /// </summary>
+    public BrowserTabAddress ReadFrontTabAddress(RunningAppInfo app)
+    {
+        var client = GetClient();
+        if (client is null || app.Pid <= 0) return BrowserTabAddress.Unknown;
+        return Run(() => ReadFrontTabAddressAsync(client, app), TimeSpan.FromMilliseconds(1500));
+    }
+
+    private async Task<BrowserTabAddress> ReadFrontTabAddressAsync(AtspiClient client, RunningAppInfo app)
+    {
+        var front = ResolveFront();
+        string title = front.App.Pid == app.Pid ? front.Title : string.Empty;
+        var frame = await FindFrontFrameAsync(client, app, title).ConfigureAwait(false);
+        if (frame is not { } root) return BrowserTabAddress.Unknown;
+
+        var sw = Stopwatch.StartNew();
+        var queue = new Queue<(AtspiRef Node, int Depth)>();
+        queue.Enqueue((root, 0));
+        int visited = 0;
+        while (queue.Count > 0 && visited < 400 && sw.ElapsedMilliseconds < 1000)
+        {
+            var (node, depth) = queue.Dequeue();
+            visited++;
+            string role = await client.GetRoleNameAsync(node).ConfigureAwait(false);
+            if (role is "document web" or "document frame")
+            {
+                if (depth > 0)
+                {
+                    ulong st = await client.GetStatesAsync(node).ConfigureAwait(false);
+                    if (!AtspiState.Has(st, AtspiState.Showing)) continue;
+                }
+                foreach (var name in new[] { "DocURL", "URI" })
+                {
+                    string url = (await client.GetDocumentAttributeAsync(node, name).ConfigureAwait(false)).Trim();
+                    if (url.Length > 0) return new BrowserTabAddress(url, Known: true);
+                }
+                // The browser shows the page but not its address: keep looking (a frame may be first).
+                continue;
+            }
+            if (depth < 14)
+            {
+                foreach (var child in (await client.GetChildrenAsync(node).ConfigureAwait(false)).Take(40))
+                    queue.Enqueue((child, depth + 1));
+            }
+        }
+        return BrowserTabAddress.Unknown;
+    }
+
     /// <summary>Text of the frontmost window's document or focused text area, for read_text.</summary>
     public async Task<string?> ReadFrontmostDocumentTextAsync(int maxChars, CancellationToken ct)
     {

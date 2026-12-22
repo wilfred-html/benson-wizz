@@ -6,7 +6,6 @@ enum LocalModelKind: String, CaseIterable, Identifiable, Sendable {
     case parakeetV2
     case parakeetUltra
     case silero
-    case smartTurn
     case voiceID
     case echoCancellation
 
@@ -17,7 +16,6 @@ enum LocalModelKind: String, CaseIterable, Identifiable, Sendable {
         case .parakeetV2: return "Voice pack: Parakeet v2"
         case .parakeetUltra: return "Voice pack: Parakeet Ultra"
         case .silero: return "Smart speech detection"
-        case .smartTurn: return "Smart turn detection"
         case .voiceID: return "Voice ID"
         case .echoCancellation: return "Echo cancellation"
         }
@@ -28,7 +26,6 @@ enum LocalModelKind: String, CaseIterable, Identifiable, Sendable {
         case .parakeetV2: return "Accurate English speech recognition."
         case .parakeetUltra: return "Accurate speech recognition in 25 languages."
         case .silero: return "Silero VAD. Tells speech from keyboard clicks and noise."
-        case .smartTurn: return "Smart Turn v3.2. Hears when you have finished a thought."
         case .voiceID: return "Recognizes your voice so Benson only acts on you."
         case .echoCancellation: return "LocalVQE. Hears you over media from the speakers."
         }
@@ -39,7 +36,6 @@ enum LocalModelKind: String, CaseIterable, Identifiable, Sendable {
         switch self {
         case .parakeetV2, .parakeetUltra: return "about 630 MB"
         case .silero: return "about 2 MB"
-        case .smartTurn: return "about 16 MB"
         case .voiceID: return "about 8 MB"
         case .echoCancellation: return "about 19 MB"
         }
@@ -49,7 +45,6 @@ enum LocalModelKind: String, CaseIterable, Identifiable, Sendable {
         switch self {
         case .parakeetV2, .parakeetUltra: return "waveform"
         case .silero: return "ear"
-        case .smartTurn: return "arrow.turn.down.left"
         case .voiceID: return "person.wave.2"
         case .echoCancellation: return "speaker.wave.2"
         }
@@ -63,11 +58,10 @@ enum LocalModelKind: String, CaseIterable, Identifiable, Sendable {
         }
     }
 
+    /// Parakeet and Silero are one row on Local Models: the voice pack.
     var searchEntry: SettingsSearchEntry {
         switch self {
-        case .parakeetV2, .parakeetUltra: return SettingsIndex.localVoicePack
-        case .silero: return SettingsIndex.localSilero
-        case .smartTurn: return SettingsIndex.localSmartTurn
+        case .parakeetV2, .parakeetUltra, .silero: return SettingsIndex.localVoicePack
         case .voiceID: return SettingsIndex.localVoiceID
         case .echoCancellation: return SettingsIndex.localEchoCancellation
         }
@@ -79,7 +73,6 @@ enum LocalModelKind: String, CaseIterable, Identifiable, Sendable {
         case .parakeetV2: return ParakeetLocalSTT.cacheDirectory(for: .englishV2)
         case .parakeetUltra: return ParakeetLocalSTT.cacheDirectory(for: .multilingualUltra)
         case .silero: return SileroVADController.cachedModelURL()
-        case .smartTurn: return SmartTurnController.cachedModelDirectory()?.deletingLastPathComponent()
         case .voiceID: return SpeakerVerifierController.cachedModelURL()
         case .echoCancellation: return SpeechEnhancerController.cachedModelURL()
         }

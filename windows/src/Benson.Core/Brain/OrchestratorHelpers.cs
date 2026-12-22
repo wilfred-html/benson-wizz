@@ -965,7 +965,7 @@ public static class OrchestratorHelpers
             JarvisPhase.Acting => (liveStatusText ?? string.Empty).Trim() is { Length: > 0 } live && AllowedActingStatusLabels.Contains(live)
                 ? live
                 : "Working",
-            JarvisPhase.Confirming => "Confirm action",
+            JarvisPhase.Confirming => "Waiting for you",
             JarvisPhase.Paused => PausePolicy.PausedStatusLabel,
             JarvisPhase.Error => !string.IsNullOrWhiteSpace(errorPillLabel) ? errorPillLabel.Trim() : "Error",
             JarvisPhase.Sleeping => isGuideActive ? $"Guide {guideProgressLabel}" : "Working",

@@ -118,10 +118,13 @@ public enum LLMRetryPolicy {
             switch llm {
             case .httpError(let status, let body):
                 if bodySaysDoNotRetry(body) { return false }
+                // No provider fits the OpenRouter routing: waiting will not change that.
+                if OpenRouterRouting.isNoMatchingProviderError(body) { return false }
                 if let should = hint?.shouldRetry { return should }
                 return isRetryableStatus(status)
             case .serverStreamError(let type, let message):
                 if bodySaysDoNotRetry(message) { return false }
+                if OpenRouterRouting.isNoMatchingProviderError(message) { return false }
                 return ["overloaded_error", "api_error", "server_error", "timeout_error", "rate_limit_error", "rate_limit_exceeded"].contains(type.lowercased())
             case .missingAPIKey, .invalidEndpoint, .invalidResponse, .refusal:
                 return false
@@ -289,6 +292,9 @@ public enum LLMErrorKind: String, Sendable, Equatable {
     case billing
     case permission
     case modelNotFound
+    /// OpenRouter has no provider for the model that fits the routing (no-retention providers only, or the
+    /// account's own privacy settings).
+    case noMatchingProvider
     case rateLimited
     case overloaded
     case serverError
@@ -356,6 +362,7 @@ public enum LLMErrorClassifier {
                     : .invalidOutput
             case .serverStreamError(let type, let message):
                 if LLMRetryPolicy.bodySaysDoNotRetry(message) { return .billing }
+                if OpenRouterRouting.isNoMatchingProviderError(message) { return .noMatchingProvider }
                 switch type.lowercased() {
                 case "overloaded_error": return .overloaded
                 case "rate_limit_error", "rate_limit_exceeded": return .rateLimited
@@ -370,6 +377,9 @@ public enum LLMErrorClassifier {
                 let parsed = parseErrorBody(body)
                 let low = body.lowercased()
                 if LLMRetryPolicy.bodySaysDoNotRetry(body) || status == 402 { return .billing }
+                if (status == 404 || status == 503), OpenRouterRouting.isNoMatchingProviderError(body) {
+                    return .noMatchingProvider
+                }
                 switch status {
                 case 401: return .invalidKey
                 case 403: return .permission
@@ -415,10 +425,12 @@ public enum LLMErrorClassifier {
 
     /// `provider` is the user-facing name ("Anthropic", "OpenAI", or the custom endpoint's label).
     /// `actionsAlreadyRan` switches the retry button to "Continue" so a half-finished task is resumed, not repeated.
+    /// `openRouterRouting` names the routing settings that are on when no OpenRouter provider fits them.
     public static func present(
         _ error: Error,
         provider: String,
-        actionsAlreadyRan: Bool = false
+        actionsAlreadyRan: Bool = false,
+        openRouterRouting: OpenRouterRouting = .off
     ) -> LLMErrorPresentation {
         let kind = kind(of: error)
         let name = provider.isEmpty ? "The model provider" : provider
@@ -456,6 +468,13 @@ public enum LLMErrorClassifier {
             return LLMErrorPresentation(
                 kind: kind,
                 message: "\(name) does not recognize the selected model. Check the model name in Settings.",
+                actionLabel: "Open Settings",
+                action: .openSettings
+            )
+        case .noMatchingProvider:
+            return LLMErrorPresentation(
+                kind: kind,
+                message: OpenRouterRouting.noMatchingProviderMessage(routing: openRouterRouting),
                 actionLabel: "Open Settings",
                 action: .openSettings
             )

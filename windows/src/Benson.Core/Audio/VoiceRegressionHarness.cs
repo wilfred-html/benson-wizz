@@ -329,7 +329,7 @@ public static class VoiceRegressionHarness
         public double MinWakeRecall { get; set; } = 1.0;
         public int MaxFalseWakes { get; set; } = 0;
         public int MaxWrongCommands { get; set; } = 0;
-        public int MinSideConversationDropped { get; set; } = 10;
+        public int MinSideConversationDropped { get; set; } = 12;
         public int MaxCommandsWronglyDropped { get; set; } = 0;
         public IReadOnlyList<string> KindsWithNoEarlyCuts { get; set; } = ["complete", "deictic", "instant", "thinkingPause"];
         public int MaxMidPauseEarlyCuts { get; set; } = 1;

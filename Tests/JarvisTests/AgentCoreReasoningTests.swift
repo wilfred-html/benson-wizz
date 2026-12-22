@@ -48,7 +48,7 @@ final class AgentCoreReasoningTests: XCTestCase {
     // MARK: - Forced tool choice
 
     func testForcedToolChoiceIsNeverSentToModelsThatRejectIt() {
-        for model in ["claude-sonnet-5-5", "claude-opus-5-5", "claude-fable-5-2", "claude-fable-5-1", "claude-mythos-5-2"] {
+        for model in ["claude-sonnet-5-5", "claude-sonnet-5-6", "anthropic/claude-sonnet-5.6", "claude-opus-5-5", "claude-opus-5-6", "claude-fable-5-2", "claude-fable-5-1", "claude-mythos-5-2"] {
             XCTAssertTrue(TurnReasoningPolicy.rejectsForcedToolChoice(modelID: model), model)
             let body = AnthropicClient.shared.buildRequestBody(payload([ConversationMessage(role: .user, text: "hi")], model: model, tier: .deep))
             XCTAssertEqual(toolChoiceType(body), "auto", model)
@@ -239,6 +239,8 @@ final class AgentCoreReasoningTests: XCTestCase {
         XCTAssertFalse(TurnReasoningPolicy.supportsPerMessageEffort(modelID: "claude-haiku-4-5-20251001"))
         XCTAssertTrue(TurnReasoningPolicy.supportsPerMessageEffort(modelID: "claude-haiku-5-5"))
         XCTAssertTrue(TurnReasoningPolicy.supportsPerMessageEffort(modelID: "claude-sonnet-5-5"))
+        XCTAssertTrue(TurnReasoningPolicy.supportsPerMessageEffort(modelID: "anthropic/claude-sonnet-5.6"))
+        XCTAssertTrue(TurnReasoningPolicy.supportsPerMessageEffort(modelID: "claude-opus-5-6"))
         XCTAssertTrue(TurnReasoningPolicy.supportsPerMessageEffort(modelID: "claude-opus-5"))
         XCTAssertFalse(TurnReasoningPolicy.supportsPerMessageEffort(modelID: "claude-opus-4-8"))
     }

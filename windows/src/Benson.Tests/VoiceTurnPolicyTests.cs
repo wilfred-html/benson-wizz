@@ -491,13 +491,13 @@ public sealed class VoiceTurnPolicyTests
         var settingsPath = Path.Combine(tempDir, "settings.json");
         var logPath = Path.Combine(tempDir, "events.log");
 
+        // Without the Earlybird weights the system speech engine hears everything (SttMode picks itself).
         var state = new AppState(new InMemorySecretStore(), earlybirdAvailable: false, settingsPath: settingsPath, eventsLogPath: logPath)
         {
-            SttMode = STTProviderMode.WindowsLocal,
             WakeWord = "benson",
-            EnableChimes = false,
-            UseSileroVad = false
+            EnableChimes = false
         };
+        Assert.That(state.SttMode, Is.EqualTo(STTProviderMode.WindowsLocal));
 
         var capture = new FakeAudioCaptureService();
         using var earlybird = new EarlybirdLocalStt();
@@ -507,7 +507,6 @@ public sealed class VoiceTurnPolicyTests
         using var cues = new FakeSoundCuePlayer();
         using var controller = new WakeAndSttController(
             state,
-            new InMemorySecretStore(),
             capture,
             earlybird,
             parakeet,

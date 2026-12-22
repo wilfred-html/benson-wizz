@@ -1,0 +1,29 @@
+{
+  "manifest_version": 3,
+  "name": "Benson",
+  "short_name": "Benson",
+  "version": "1.0.0",
+  "description": "Lets the Benson Mac app use web pages through their real buttons and fields, without moving your pointer.",
+  "key": "MIIBIjANBgkqhkiG9w0BAQEFAAOCAQ8AMIIBCgKCAQEApKOk14L+hMPMpdN0xO7+oL1gdYhAoXUFCK/NfwAR3n/Uqkhl/hY7HjM/jYEOItpgjsBU/j62cKJ9BcD1wCSW49+yEHvYyuR/WJR4mYqT+0+q/7kpdgYUjbrg8Hz0U1kvBfiueDlooefJnUcRrZhDbuGDcxuJvJB8PuzU2KBiq3jXoYG1DzQ5rv+YVoVy7Xy703HyoooAzJCVttAWpQW8avzwBpuisbA5Vxgu2Dw1NvdIDTlrqIG/VqMu8/g+NBk/U9Sziu8NGMVlKP6axtByVZysQ3YePqvb1RVkF4XiCLUvokPWF/nhXmZNpk1bKFQvdLt5g5mCCx7Mdw8zTcthkQIDAQAB",
+  "minimum_chrome_version": "121",
+  "permissions": ["nativeMessaging", "scripting", "alarms"],
+  "host_permissions": ["<all_urls>"],
+  "background": {
+    "service_worker": "background.js",
+    "type": "module"
+  },
+  "action": {
+    "default_title": "Benson",
+    "default_popup": "popup.html",
+    "default_icon": {
+      "16": "icons/icon16.png",
+      "32": "icons/icon32.png"
+    }
+  },
+  "icons": {
+    "16": "icons/icon16.png",
+    "32": "icons/icon32.png",
+    "48": "icons/icon48.png",
+    "128": "icons/icon128.png"
+  }
+}

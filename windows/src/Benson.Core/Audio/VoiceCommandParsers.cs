@@ -38,16 +38,6 @@ public static class VoiceCommandParsers
         "stop", "abort", "halt", "freeze"
     };
 
-    private static readonly HashSet<string> ConfirmWords = new(StringComparer.Ordinal)
-    {
-        "confirm", "confirm action", "approve", "approved", "go ahead"
-    };
-
-    private static readonly HashSet<string> DenyWords = new(StringComparer.Ordinal)
-    {
-        "cancel", "no", "stop", "abort", "never mind", "deny"
-    };
-
     private static readonly HashSet<string> BlockedStopPredecessors = new(StringComparer.Ordinal)
     {
         "don't", "dont", "not", "never", "without",
@@ -527,14 +517,15 @@ public static class VoiceCommandParsers
         if (!words.Overlaps(EffortTopicCues)) return null;
         if (low.Split(' ', StringSplitOptions.RemoveEmptyEntries).Length > 12) return null;
 
+        // Effort has three levels (Fast, Balanced, Thorough); the highest and lowest words land on the ends.
         if (low.Contains("extra high", StringComparison.Ordinal) || low.Contains("x high", StringComparison.Ordinal) ||
             words.Contains("xhigh") || words.Contains("max") || words.Contains("maximum") ||
-            words.Contains("highest") || words.Contains("ultra"))
+            words.Contains("highest") || words.Contains("ultra") || words.Contains("thorough"))
         {
-            return new EffortVoiceCommand(EffortCommandKind.Absolute, ReasoningEffortLevel.Max);
+            return new EffortVoiceCommand(EffortCommandKind.Absolute, ReasoningEffortLevel.High);
         }
         if (words.Contains("lowest") || words.Contains("minimum") || words.Contains("min") ||
-            words.Contains("none") || words.Contains("off") || words.Contains("fastest"))
+            words.Contains("none") || words.Contains("off") || words.Contains("fastest") || words.Contains("fast"))
         {
             return new EffortVoiceCommand(EffortCommandKind.Absolute, ReasoningEffortLevel.Lowest);
         }
@@ -548,7 +539,7 @@ public static class VoiceCommandParsers
         }
         if (words.Contains("low"))
         {
-            return new EffortVoiceCommand(EffortCommandKind.Absolute, ReasoningEffortLevel.Low);
+            return new EffortVoiceCommand(EffortCommandKind.Absolute, ReasoningEffortLevel.Lowest);
         }
 
         if (words.Contains("increase") || words.Contains("higher") || words.Contains("more") ||
@@ -1383,55 +1374,6 @@ public static class VoiceCommandParsers
         }
 
         return true;
-    }
-
-    private static readonly HashSet<string> ConfirmNegationWords = new(StringComparer.Ordinal)
-    {
-        "no", "not", "don't", "dont", "never", "cancel", "stop", "abort", "deny"
-    };
-
-    public static bool IsConfirmWord(string raw)
-    {
-        if (string.IsNullOrWhiteSpace(raw)) return false;
-        var text = raw.ToLowerInvariant().Replace('\u2019', '\'');
-        var words = new List<string>();
-        int i = 0;
-        while (i < text.Length)
-        {
-            while (i < text.Length && !(char.IsLetterOrDigit(text[i]) || text[i] == '\'')) i++;
-            if (i >= text.Length) break;
-            int start = i;
-            while (i < text.Length && (char.IsLetterOrDigit(text[i]) || text[i] == '\'')) i++;
-            var tok = text.Substring(start, i - start).Trim('\'');
-            if (tok.Length > 0) words.Add(tok);
-        }
-        if (words.Count == 0 || words.Count > 4) return false;
-        foreach (var w in words)
-        {
-            if (ConfirmNegationWords.Contains(w)) return false;
-        }
-        return MatchesAnyPhrase(raw, ConfirmWords);
-    }
-
-    public static bool IsDenyWord(string raw) => MatchesAnyPhrase(raw, DenyWords);
-
-    private static bool MatchesAnyPhrase(string? raw, HashSet<string> phrases)
-    {
-        if (string.IsNullOrWhiteSpace(raw)) return false;
-        var text = raw.ToLowerInvariant();
-        var words = SplitLettersToSet(text);
-        foreach (var phrase in phrases)
-        {
-            if (phrase.Contains(' '))
-            {
-                if (text.Contains(phrase, StringComparison.Ordinal)) return true;
-            }
-            else if (words.Contains(phrase))
-            {
-                return true;
-            }
-        }
-        return false;
     }
 
     public static string CleanSmartDictation(string raw)

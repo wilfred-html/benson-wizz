@@ -62,6 +62,7 @@ internal sealed class AtspiClient : IDisposable
     private const string TextIface = "org.a11y.atspi.Text";
     private const string EditableTextIface = "org.a11y.atspi.EditableText";
     private const string ValueIface = "org.a11y.atspi.Value";
+    private const string DocumentIface = "org.a11y.atspi.Document";
 
     public static readonly TimeSpan CallTimeout = TimeSpan.FromMilliseconds(900);
 
@@ -329,6 +330,24 @@ internal sealed class AtspiClient : IDisposable
         catch
         {
             return false;
+        }
+    }
+
+    /// <summary>
+    /// A document attribute (Document.GetAttributeValue), such as "DocURL" (Firefox) or "URI" (Chromium); empty
+    /// when the object is not a document or does not say.
+    /// </summary>
+    public async Task<string> GetDocumentAttributeAsync(AtspiRef obj, string name)
+    {
+        try
+        {
+            return await _bus.CallAsync(obj.Bus, obj.Path, DocumentIface, "GetAttributeValue", "s",
+                (ref MessageWriter w) => w.WriteString(name),
+                static (Message m, object? _) => m.GetBodyReader().ReadString(), CallTimeout).ConfigureAwait(false);
+        }
+        catch
+        {
+            return string.Empty;
         }
     }
 

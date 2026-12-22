@@ -1,21 +1,22 @@
-import Security
 import SwiftUI
 
-/// Wake phrase, speech recognition, spoken replies, microphone and the optional voice models.
+/// Wake phrase, speech recognition, spoken replies, microphone and Voice ID. Echo cancellation and the
+/// Mac audio buffer are under Show advanced. The speech engine, the voice pack model and the listening
+/// rules pick themselves (see `SpeechLanguagePlan` and `AutomaticBehaviour.swift`).
 struct VoiceSettingsPage: View {
     @ObservedObject var appState: AppState
     @EnvironmentObject private var navigator: SettingsNavigator
 
     private enum Field: Hashable {
-        case wakeWord, groqKey
+        case wakeWord
     }
 
     @FocusState private var focusedField: Field?
     @State private var showCustomWakeField = false
     @State private var customWakeWordDraft = ""
     @State private var inputDevices: [AudioInputDeviceInfo] = []
-    @State private var groqKeyInput = ""
-    @State private var groqStatusNote = ""
+
+    private let plan = SpeechLanguagePlan.current
 
     var body: some View {
         SettingsForm(page: .voice) {
@@ -27,18 +28,11 @@ struct VoiceSettingsPage: View {
 
             SettingsAdvancedToggle(page: .voice)
             if navigator.isAdvancedExpanded(.voice) {
-                speechEngineSection
-                listeningSection
-                detectionSection
-                macAudioSection
+                advancedAudioSection
             }
         }
         .onAppear {
             inputDevices = AudioInputDevices.availableInputs()
-        }
-        .onReceive(NotificationCenter.default.publisher(for: .bensonSettingsWindowClosed)) { _ in
-            groqKeyInput = ""
-            groqStatusNote = ""
         }
     }
 
@@ -105,69 +99,116 @@ struct VoiceSettingsPage: View {
         }
     }
 
-    // MARK: - Speech recognition summary
-
-    private var isLocalHybrid: Bool {
-        appState.sttMode == .earlybird || appState.sttMode == .parakeet
-    }
+    // MARK: - Speech recognition
 
     private var voicePackSummaryText: String {
-        switch appState.sttMode {
-        case .earlybird, .parakeet:
-            return appState.isParakeetInstalled
-                ? "Speech is recognized on this Mac (\(appState.parakeetModelChoice.shortName) voice pack installed)."
-                : "Speech is recognized on this Mac with the lighter built-in engine. The voice pack (~630 MB) is more accurate."
-        case .appleLocal:
-            return "Speech is recognized on this Mac with Apple Speech."
-        case .openAI:
-            return "Commands are transcribed by OpenAI (short clips only)."
-        case .groq:
-            return "Commands are transcribed by Groq (short clips only)."
+        if appState.sttMode == .appleLocal && !appState.isParakeetInstalled {
+            return "Speech is recognized on this Mac with Apple's speech recognition."
+        }
+        return appState.isParakeetInstalled
+            ? "Speech is recognized on this Mac by the \(appState.parakeetModelChoice.shortName) voice pack."
+            : "Speech is recognized on this Mac with the lighter built-in engine. The voice pack (about 630 MB) is more accurate."
+    }
+
+    @ViewBuilder
+    private var voicePackRow: some View {
+        if appState.isParakeetDownloading {
+            VStack(alignment: .leading, spacing: 6) {
+                SettingLabel(
+                    title: "Voice pack",
+                    detail: appState.parakeetStatusNote.isEmpty ? "Downloading the voice pack…" : appState.parakeetStatusNote
+                )
+                if let fraction = appState.parakeetDownloadFraction {
+                    ProgressView(value: fraction)
+                        .controlSize(.small)
+                        .accessibilityLabel("Voice pack download")
+                } else {
+                    ProgressView().controlSize(.small)
+                }
+                Text("Benson already works with the lighter built-in engine and switches over when this finishes.")
+                    .font(.subheadline)
+                    .foregroundStyle(.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+            .settingAnchor(SettingsIndex.voicePack)
+        } else {
+            SettingsRow(title: "Voice pack", detail: voicePackSummaryText, entry: SettingsIndex.voicePack) {
+                if appState.isParakeetInstalled {
+                    SettingsStatusBadge(text: "Ready", systemImage: "checkmark", tint: .green)
+                } else {
+                    Button("Download") {
+                        ParakeetLocalSTT.shared.downloadModel()
+                    }
+                    .help("Download the voice pack (about 630 MB, one time)")
+                }
+            }
+            if !appState.parakeetStatusNote.isEmpty && !appState.isParakeetInstalled {
+                SettingsNote(text: appState.parakeetStatusNote, systemImage: "exclamationmark.triangle.fill", tint: .orange)
+            }
+        }
+    }
+
+    /// A language the voice pack does not cover: Apple's speech recognition understands it.
+    private var appleLanguageRow: some View {
+        let allowed = appState.permissions.speechRecognition
+        return SettingsRow(
+            title: "Speech recognition",
+            detail: allowed
+                ? "Commands in \(plan.languageName) are recognized on this Mac by Apple's speech recognition. Earlybird hears the wake phrase."
+                : "Commands in \(plan.languageName) need Apple's speech recognition. Allow it so Benson understands them.",
+            detailTint: allowed ? nil : .orange,
+            entry: SettingsIndex.voicePack
+        ) {
+            if allowed {
+                SettingsStatusBadge(text: "Ready", systemImage: "checkmark", tint: .green)
+            } else {
+                Button("Allow…") {
+                    SettingsActions.requestSpeechRecognition(appState)
+                }
+            }
+        }
+    }
+
+    /// Where commands are turned into text. The wake word and the live preview always stay on this Mac.
+    @ViewBuilder
+    private var transcriptionRow: some View {
+        Picker(selection: $appState.transcriptionMode) {
+            ForEach(TranscriptionMode.allCases) { mode in
+                Text(mode.title).tag(mode)
+            }
+        } label: {
+            SettingLabel(title: "Transcription", detail: appState.transcriptionMode.detail)
+        }
+        .accessibilityLabel("Transcription")
+        .settingAnchor(SettingsIndex.transcription)
+
+        if appState.transcriptionMode.sendsAudio {
+            if let provider = appState.cloudTranscriptionProvider {
+                if provider != .openRouter {
+                    SettingsNote(text: "Uses your \(provider.label) key, because no OpenRouter key is saved.")
+                }
+            } else {
+                SettingsNote(
+                    text: "This needs an OpenRouter key, under Model & Keys. Until one is saved, speech stays on this Mac.",
+                    systemImage: "info.circle"
+                )
+            }
         }
     }
 
     private var speechSection: some View {
-        Section("Speech recognition") {
-            if appState.isParakeetDownloading {
-                VStack(alignment: .leading, spacing: 6) {
-                    SettingLabel(
-                        title: "Voice pack",
-                        detail: appState.parakeetStatusNote.isEmpty ? "Downloading the voice pack…" : appState.parakeetStatusNote
-                    )
-                    if let fraction = appState.parakeetDownloadFraction {
-                        ProgressView(value: fraction)
-                            .controlSize(.small)
-                            .accessibilityLabel("Voice pack download")
-                    } else {
-                        ProgressView().controlSize(.small)
-                    }
-                    Text("Benson already works with the lighter built-in engine and switches over when this finishes.")
-                        .font(.subheadline)
-                        .foregroundStyle(.secondary)
-                        .fixedSize(horizontal: false, vertical: true)
-                }
-                .settingAnchor(SettingsIndex.voicePack)
+        Section {
+            if plan.usesVoicePack {
+                voicePackRow
             } else {
-                SettingsRow(title: "Voice pack", detail: voicePackSummaryText, entry: SettingsIndex.voicePack) {
-                    if isLocalHybrid && !appState.isParakeetInstalled {
-                        Button("Download") {
-                            ParakeetLocalSTT.shared.downloadModel()
-                        }
-                        .help("Download the high-accuracy voice pack (~630 MB, one time)")
-                    } else {
-                        SettingsStatusBadge(text: "Ready", systemImage: "checkmark", tint: .green)
-                    }
-                    Button("Options…") {
-                        withAnimation(.snappy(duration: 0.22)) {
-                            navigator.reveal(SettingsIndex.speechEngine)
-                        }
-                    }
-                    .help("Speech engine options are under Show advanced")
-                }
-                if !appState.parakeetStatusNote.isEmpty && !appState.isParakeetInstalled {
-                    SettingsNote(text: appState.parakeetStatusNote, systemImage: "exclamationmark.triangle.fill", tint: .orange)
-                }
+                appleLanguageRow
             }
+            transcriptionRow
+        } header: {
+            Text("Speech recognition")
+        } footer: {
+            Text("Benson ignores talk meant for someone else, needs the wake phrase while media plays, and stops listening while the Mac is locked.")
+                .foregroundStyle(.secondary)
         }
     }
 
@@ -198,54 +239,62 @@ struct VoiceSettingsPage: View {
         return "Benson reads its replies aloud with this voice."
     }
 
-    /// What the barge-in toggle really does: only "stop" or the wake word interrupt, not any speech.
-    private var bargeInSubtitle: String {
-        if appState.voiceReplyChoice == .off {
-            return "Turn on a reply voice first."
+    /// True when this build has no voice besides the system one, so spoken replies are a plain switch.
+    private var onlySystemVoice: Bool {
+        selectableVoiceChoices.allSatisfy { $0 == .off || $0 == .system }
+    }
+
+    private var previewButton: some View {
+        Button {
+            DarianTTSPlayer.shared.speak(
+                "Ready whenever you need me.",
+                voice: appState.voiceReplyChoice
+            )
+        } label: {
+            Image(systemName: "speaker.wave.2.fill")
         }
-        if DarianTTSPlayer.resolvedEngine(for: appState.voiceReplyChoice) == .systemVoice {
-            return "Not available with the system voice, which mutes the mic while it speaks."
-        }
-        return "Say \u{201C}stop\u{201D} or the wake phrase to cut Benson off. Keeps the mic open with echo cancellation; other speech does not interrupt."
+        .help("Preview the \(appState.voiceReplyChoice.displayName) voice")
+        .accessibilityLabel("Preview voice")
     }
 
     private var repliesSection: some View {
         Section("Replies") {
-            LabeledContent {
-                HStack(spacing: 8) {
+            if onlySystemVoice {
+                SettingsToggleWithAccessory(
+                    title: "Speak replies",
+                    detail: appState.voiceReplyChoice == .off
+                        ? "Benson answers in a card only."
+                        : "Benson reads its replies aloud with the macOS system voice. Add an Enhanced or Premium voice in Accessibility > Spoken Content for a more natural sound.",
+                    isOn: Binding(
+                        get: { appState.voiceReplyChoice != .off },
+                        set: { appState.voiceReplyChoice = $0 ? .system : .off }
+                    ),
+                    entry: SettingsIndex.replyVoice
+                ) {
                     if appState.voiceReplyChoice != .off {
-                        Button {
-                            DarianTTSPlayer.shared.speak(
-                                "Ready whenever you need me.",
-                                voice: appState.voiceReplyChoice
-                            )
-                        } label: {
-                            Image(systemName: "speaker.wave.2.fill")
-                        }
-                        .help("Preview the \(appState.voiceReplyChoice.displayName) voice")
-                        .accessibilityLabel("Preview voice")
+                        previewButton
                     }
-                    Picker("Reply voice", selection: $appState.voiceReplyChoice) {
-                        ForEach(selectableVoiceChoices) { choice in
-                            Text(choice.displayName).tag(choice)
-                        }
-                    }
-                    .labelsHidden()
-                    .fixedSize()
-                    .accessibilityLabel("Reply voice")
                 }
-            } label: {
-                SettingLabel(title: "Reply voice", detail: replyVoiceDetail)
+            } else {
+                LabeledContent {
+                    HStack(spacing: 8) {
+                        if appState.voiceReplyChoice != .off {
+                            previewButton
+                        }
+                        Picker("Reply voice", selection: $appState.voiceReplyChoice) {
+                            ForEach(selectableVoiceChoices) { choice in
+                                Text(choice.displayName).tag(choice)
+                            }
+                        }
+                        .labelsHidden()
+                        .fixedSize()
+                        .accessibilityLabel("Reply voice")
+                    }
+                } label: {
+                    SettingLabel(title: "Reply voice", detail: replyVoiceDetail)
+                }
+                .settingAnchor(SettingsIndex.replyVoice)
             }
-            .settingAnchor(SettingsIndex.replyVoice)
-
-            SettingsToggle(
-                title: "Interrupt while speaking",
-                detail: bargeInSubtitle,
-                isOn: $appState.enableTTSBargeIn,
-                entry: SettingsIndex.interruptWhileSpeaking
-            )
-            .disabled(appState.voiceReplyChoice == .off)
 
             SettingsToggle(
                 title: "Sound chimes",
@@ -285,16 +334,12 @@ struct VoiceSettingsPage: View {
                     .accessibilityLabel("Microphone")
                 }
             } label: {
-                SettingLabel(title: "Microphone", detail: "The input Benson listens on.")
+                SettingLabel(
+                    title: "Microphone",
+                    detail: "The input Benson listens on. On System Default, Benson uses the Mac's own mic while AirPods or other Bluetooth headphones are connected, so they keep full-quality sound."
+                )
             }
             .settingAnchor(SettingsIndex.microphone)
-
-            SettingsToggle(
-                title: "Use built-in mic with Bluetooth headphones",
-                detail: "Keeps AirPods in high-quality playback instead of call mode. Leave off if you use Benson away from the Mac or with the lid closed.",
-                isOn: $appState.preferBuiltInMicWithBluetooth,
-                entry: SettingsIndex.builtInMicWithBluetooth
-            )
         }
     }
 
@@ -334,7 +379,7 @@ struct VoiceSettingsPage: View {
         if !appState.enhancerStatusNote.isEmpty {
             return appState.enhancerStatusNote
         }
-        return "Cancels loud media from the laptop speakers while it is on."
+        return "Hears you over music or video from the Mac's speakers, so follow-ups work without the wake phrase. Needs a 19 MB download and audio-capture permission."
     }
 
     private var voiceIDSection: some View {
@@ -351,28 +396,8 @@ struct VoiceSettingsPage: View {
                     speakerVerifierActionControl
                 }
             }
-
-            SettingsToggleWithAccessory(
-                title: "Echo cancellation",
-                detail: speechEnhancerSubtitle,
-                detailTint: enhancerStatusIsWarning ? .orange : nil,
-                isOn: $appState.useSpeechEnhancement,
-                isToggleEnabled: SystemAudioLoopback.isSupported,
-                entry: SettingsIndex.echoCancellation
-            ) {
-                if SystemAudioLoopback.isSupported && !appState.isEnhancerModelInstalled {
-                    if appState.isEnhancerDownloading {
-                        ProgressView().controlSize(.small)
-                            .accessibilityLabel("Downloading echo cancellation model")
-                    } else {
-                        Button("Download (~19 MB)") {
-                            SettingsActions.downloadEnhancerModel(appState)
-                        }
-                    }
-                }
-            }
         } header: {
-            Text("Voice ID and echo cancellation (Beta)")
+            Text("Voice ID (Beta)")
         }
     }
 
@@ -404,257 +429,35 @@ struct VoiceSettingsPage: View {
         }
     }
 
-    // MARK: - Advanced: speech engine
+    // MARK: - Advanced: audio
 
-    private var speechEngineSection: some View {
-        Section("Speech engine") {
-            Picker(selection: $appState.sttMode) {
-                Text(appState.isParakeetInstalled ? "Earlybird + Parakeet ($0)" : "Earlybird (Fast, $0)")
-                    .tag(STTProviderMode.earlybird)
-                Text("\(appState.parakeetModelChoice.shortName) ($0, Best Offline)")
-                    .tag(STTProviderMode.parakeet)
-                Text("Apple Speech ($0, Built-in)")
-                    .tag(STTProviderMode.appleLocal)
-                Text("OpenAI Cloud (Accurate)")
-                    .tag(STTProviderMode.openAI)
-                Text("Groq Whisper Turbo (Fast Cloud)")
-                    .tag(STTProviderMode.groq)
-            } label: {
-                SettingLabel(title: "Speech engine", detail: "What turns your voice into text.")
-            }
-            .settingAnchor(SettingsIndex.speechEngine)
-
-            if appState.sttMode == .earlybird || appState.sttMode == .parakeet {
-                let parakeetName = appState.parakeetModelChoice.shortName
-                Picker(selection: $appState.parakeetModelChoice) {
-                    ForEach(ParakeetModelChoice.allCases) { choice in
-                        Text(choice.displayName).tag(choice)
-                    }
-                } label: {
-                    SettingLabel(title: "Parakeet model", detail: "English (v2) is English only. Multilingual (Ultra) supports 25 languages.")
-                }
-                .pickerStyle(.segmented)
-                .settingAnchor(SettingsIndex.parakeetModel)
-
-                if appState.isParakeetDownloading {
-                    VStack(alignment: .leading, spacing: 6) {
-                        Text(appState.parakeetStatusNote.isEmpty
-                             ? "Installing \(parakeetName) (~630 MB)…"
-                             : appState.parakeetStatusNote)
-                            .font(.subheadline)
-                            .foregroundStyle(.secondary)
-                            .lineLimit(2)
-                        if let fraction = appState.parakeetDownloadFraction {
-                            ProgressView(value: fraction)
-                                .controlSize(.small)
-                                .accessibilityLabel("Voice pack download")
-                        } else {
-                            ProgressView().controlSize(.small)
-                        }
-                    }
-                } else if appState.isParakeetInstalled {
-                    SettingsRow(
-                        title: "\(parakeetName) ready",
-                        detail: "Refines every command on this Mac ($0). Stays loaded for 5 minutes after the session sleeps."
-                    ) {
-                        Button("Remove", role: .destructive) {
-                            ParakeetLocalSTT.shared.removeDownloadedModel()
-                        }
-                        .accessibilityLabel("Remove \(parakeetName)")
-                    }
-                } else {
-                    SettingsRow(
-                        title: "Add \(parakeetName)",
-                        detail: "Recommended: ~630 MB, $0, about 2.5x more accurate on casual speech."
-                    ) {
-                        Button("Download") {
-                            ParakeetLocalSTT.shared.downloadModel()
-                        }
-                        .accessibilityLabel("Download \(parakeetName)")
-                    }
-                    if !appState.parakeetStatusNote.isEmpty {
-                        SettingsNote(text: appState.parakeetStatusNote, systemImage: "exclamationmark.triangle.fill", tint: .orange)
-                    }
-                }
-                if !appState.isEarlybirdAvailable {
-                    SettingsNote(
-                        text: "Earlybird weights are missing, so Apple Speech handles the live trigger.",
-                        systemImage: "exclamationmark.triangle.fill",
-                        tint: .orange
-                    )
-                }
-            } else if appState.sttMode == .openAI {
-                if !appState.hasOpenAIKey {
-                    SettingsNote(
-                        text: "Add an OpenAI API key in Model & Keys. The same key runs gpt-4o-mini-transcribe.",
-                        systemImage: "exclamationmark.triangle.fill",
-                        tint: .orange
-                    )
-                } else {
-                    SettingsNote(text: "Uses gpt-4o-mini-transcribe (~$0.003/min). Only short command clips are sent.")
-                }
-            } else if appState.sttMode == .groq {
-                SettingsKeyRow(
-                    title: "Groq API key",
-                    detail: groqStatusNote.isEmpty
-                        ? "Uses whisper-large-v3-turbo (~150-300 ms, ~$0.04/hr). Only short command clips are sent."
-                        : groqStatusNote,
-                    detailTint: groqStatusNote.isEmpty ? nil : .orange,
-                    placeholder: "gsk_...",
-                    isSaved: appState.hasGroqKey,
-                    input: $groqKeyInput,
-                    focus: $focusedField,
-                    field: .groqKey,
-                    entry: SettingsIndex.groqKey,
-                    onSave: {
-                        let status = KeychainStore.saveWithStatus(groqKeyInput, for: .groq)
-                        if status == errSecSuccess {
-                            groqKeyInput = ""
-                            appState.refreshKeychainStatus()
-                            groqStatusNote = ""
-                            dismissFocus()
-                        } else {
-                            groqStatusNote = "Could not save key: \(KeychainStore.describeError(status))"
-                        }
-                    },
-                    onClear: {
-                        KeychainStore.delete(.groq)
-                        appState.refreshKeychainStatus()
-                        groqStatusNote = ""
-                        dismissFocus()
-                    }
-                )
-            } else {
-                SettingsNote(text: "Uses Apple's on-device speech recognition, which needs the Speech Recognition permission.")
-            }
-        }
-    }
-
-    // MARK: - Advanced: listening
-
-    private var listeningSection: some View {
-        Section("Listening") {
-            SettingsToggle(
-                title: "Ignore side conversation",
-                detail: "Follow-ups that sound like talk with someone else are dropped on this Mac. No cloud key needed.",
-                isOn: $appState.useLocalAddresseeFilter,
-                entry: SettingsIndex.ignoreSideConversation
-            )
-            SettingsToggle(
-                title: "Wake word while media plays",
-                detail: "While another app plays through the speakers, follow-ups need the wake word. Detects playback, not loudness.",
-                isOn: $appState.requireWakeWordDuringMedia,
-                entry: SettingsIndex.wakeWordDuringMedia
-            )
-            SettingsToggle(
-                title: "Pause when locked or asleep",
-                detail: "Stops listening while the Mac is locked or the display is asleep.",
-                isOn: $appState.pauseListeningWhenLocked,
-                entry: SettingsIndex.pauseWhenLocked
-            )
-        }
-    }
-
-    // MARK: - Advanced: speech detection
-
-    private var sileroVADSubtitle: String {
-        if !appState.useSileroVAD {
-            return "Off. Uses basic volume detection on this Mac."
-        }
-        if appState.isSileroVADLoaded {
-            return "Silero VAD is on. Ignores keyboard clicks and background noise."
-        }
-        if appState.isSileroVADInstalled {
-            return "Silero VAD is installed and starts when Benson listens."
-        }
-        return "Silero VAD is not downloaded yet, so basic detection is used."
-    }
-
-    private var smartTurnSubtitle: String {
-        if !appState.smartTurnStatusNote.isEmpty {
-            return appState.smartTurnStatusNote
-        }
-        if !appState.useSmartTurn {
-            return "Off. An optional ~16 MB model that hears when you have finished a thought."
-        }
-        if appState.isSmartTurnLoaded {
-            return "Smart Turn v3.2 is on. Waits longer mid-thought and replies faster when you are done."
-        }
-        if appState.isSmartTurnInstalled {
-            return "Smart Turn v3.2 is installed and starts when Benson listens."
-        }
-        return "Not downloaded yet. Download it (~16 MB) to turn it on; timers are used until then."
-    }
-
-    private var detectionSection: some View {
-        Section("Speech detection") {
+    private var advancedAudioSection: some View {
+        Section("Audio") {
             SettingsToggleWithAccessory(
-                title: "Smart speech detection",
-                detail: sileroVADSubtitle,
-                isOn: $appState.useSileroVAD,
-                entry: SettingsIndex.smartSpeechDetection
+                title: "Echo cancellation (Beta)",
+                detail: speechEnhancerSubtitle,
+                detailTint: enhancerStatusIsWarning ? .orange : nil,
+                isOn: $appState.useSpeechEnhancement,
+                isToggleEnabled: SystemAudioLoopback.isSupported,
+                entry: SettingsIndex.echoCancellation
             ) {
-                if appState.useSileroVAD && !appState.isSileroVADInstalled {
-                    if appState.isSileroVADDownloading {
+                if SystemAudioLoopback.isSupported && !appState.isEnhancerModelInstalled {
+                    if appState.isEnhancerDownloading {
                         ProgressView().controlSize(.small)
-                            .accessibilityLabel("Downloading speech detection model")
+                            .accessibilityLabel("Downloading echo cancellation model")
                     } else {
-                        Button("Download (~2 MB)") {
-                            SileroVADController.shared.downloadAndLoad()
+                        Button("Download (~19 MB)") {
+                            SettingsActions.downloadEnhancerModel(appState)
                         }
                     }
                 }
             }
-
-            SettingsToggleWithAccessory(
-                title: "Smart turn detection (Beta)",
-                detail: smartTurnSubtitle,
-                detailTint: appState.smartTurnStatusNote.hasPrefix("Download failed") ? .orange : nil,
-                isOn: $appState.useSmartTurn,
-                entry: SettingsIndex.smartTurn
-            ) {
-                if !appState.isSmartTurnInstalled {
-                    if appState.isSmartTurnDownloading {
-                        ProgressView().controlSize(.small)
-                            .accessibilityLabel("Downloading smart turn model")
-                    } else {
-                        Button("Download (~16 MB)") {
-                            SmartTurnController.shared.downloadAndLoad()
-                        }
-                    }
-                }
-            }
-        }
-    }
-
-    // MARK: - Advanced: Mac audio
-
-    private var macAudioSection: some View {
-        Section("Mac audio") {
             SettingsToggle(
                 title: "Remember recent Mac audio",
-                detail: "Optional. Keeps a private buffer in memory only, cleared on sleep and transcribed only when you ask.",
+                detail: "Optional. Keeps the last 90 seconds in memory only, cleared on sleep and transcribed only when you ask.",
                 isOn: $appState.enableSystemAudioEar,
                 entry: SettingsIndex.rememberMacAudio
             )
-            if appState.enableSystemAudioEar {
-                Picker(selection: $appState.systemAudioBufferSeconds) {
-                    Text("30s").tag(30)
-                    Text("60s").tag(60)
-                    Text("90s").tag(90)
-                    Text("120s").tag(120)
-                    Text("180s").tag(180)
-                } label: {
-                    SettingLabel(title: "Buffer length", detail: "How much recent audio Benson keeps.")
-                }
-                .pickerStyle(.segmented)
-                .accessibilityLabel("Buffer duration")
-            }
         }
-    }
-
-    private func dismissFocus() {
-        focusedField = nil
-        SettingsActions.dismissFocus()
     }
 }

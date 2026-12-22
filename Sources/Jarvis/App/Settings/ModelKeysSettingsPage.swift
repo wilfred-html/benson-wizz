@@ -1,8 +1,9 @@
 import Security
 import SwiftUI
 
-/// Provider, API keys (saved to the Keychain and checked right away), model, effort, the custom
-/// endpoint and the optional helper keys.
+/// Provider (Anthropic, OpenAI, OpenRouter, or a local or custom endpoint), API keys (saved to the Keychain and
+/// checked right away), model and effort. Show advanced holds the click scale for custom models, the one
+/// provider-specific option of the provider in use, and the optional helper keys.
 struct ModelKeysSettingsPage: View {
     @ObservedObject var appState: AppState
     @EnvironmentObject private var navigator: SettingsNavigator
@@ -32,11 +33,12 @@ struct ModelKeysSettingsPage: View {
     @State private var detectedModelsBaseURL = ""
     @State private var endpointStatusNote = ""
     @State private var isDetectingModels = false
+    @StateObject private var openRouterSignIn = OpenRouterSignInController()
 
     var body: some View {
         SettingsForm(page: .modelAndKeys) {
+            providerSection
             if appState.providerChoice == .custom {
-                customActiveSection
                 CustomEndpointSection(
                     appState: appState,
                     focusedField: $focusedField,
@@ -48,47 +50,26 @@ struct ModelKeysSettingsPage: View {
                     keyStatusNote: keyNote(for: .custom),
                     keyStatusIsWarning: keyNoteIsWarning,
                     isCheckingKey: isCheckingKey && keyStatusContext == .custom,
-                    onToggle: customToggleChanged,
                     onSaveKey: saveCustomKey,
                     onClearKey: clearCustomKey,
-                    onDismissFocus: dismissFocus,
-                    showsToggle: false
+                    onDismissFocus: dismissFocus
                 )
-            } else {
-                providerSection
             }
             effortSection
             HermesSettingsSection(appState: appState)
 
             SettingsAdvancedToggle(page: .modelAndKeys)
             if navigator.isAdvancedExpanded(.modelAndKeys) {
-                exactEffortSection
-                speedSection
-                screenshotsSection
-                accuracySection
-                if appState.providerChoice != .custom {
-                    CustomEndpointSection(
-                        appState: appState,
-                        focusedField: $focusedField,
-                        customKeyInput: $customKeyInput,
-                        detectedModels: $detectedModels,
-                        detectedModelsBaseURL: $detectedModelsBaseURL,
-                        endpointStatusNote: $endpointStatusNote,
-                        isDetectingModels: $isDetectingModels,
-                        keyStatusNote: keyNote(for: .custom),
-                        keyStatusIsWarning: keyNoteIsWarning,
-                        isCheckingKey: isCheckingKey && keyStatusContext == .custom,
-                        onToggle: customToggleChanged,
-                        onSaveKey: saveCustomKey,
-                        onClearKey: clearCustomKey,
-                        onDismissFocus: dismissFocus
-                    )
+                if appState.providerChoice == .custom {
+                    clickCoordinatesSection
                 }
+                providerOptionSection
                 helperKeysSection
             }
         }
         .onReceive(NotificationCenter.default.publisher(for: .bensonSettingsWindowClosed)) { _ in
             cancelPendingKeyVerification()
+            openRouterSignIn.cancel()
             openAIInput = ""
             openRouterInput = ""
             anthropicInput = ""
@@ -137,37 +118,26 @@ struct ModelKeysSettingsPage: View {
 
     // MARK: - Provider and key
 
-    private var customActiveSection: some View {
-        Section("Provider") {
-            SettingsRow(
-                title: "Custom or local endpoint (Experimental)",
-                detail: appState.customModelID.isEmpty ? appState.customBaseURL : appState.customModelID,
-                entry: SettingsIndex.provider
-            ) {
-                Button("Use Cloud") {
-                    cancelPendingKeyVerification()
-                    keyStatusNote = ""
-                    appState.providerChoice = .anthropic
-                }
-                .help("Switch back to Anthropic, OpenAI or OpenRouter")
-            }
-        }
-    }
-
     private var providerSection: some View {
         Section {
             Picker(selection: $appState.providerChoice) {
                 Text("Anthropic").tag(LLMProviderChoice.anthropic)
                 Text("OpenAI").tag(LLMProviderChoice.openAI)
                 Text("OpenRouter").tag(LLMProviderChoice.openRouter)
+                Text("Local or custom").tag(LLMProviderChoice.custom)
             } label: {
-                SettingLabel(title: "Provider", detail: "Benson is tuned best for Claude Haiku 5.5.")
+                SettingLabel(
+                    title: "Provider",
+                    detail: appState.providerChoice == .custom
+                        ? "Any OpenAI-compatible server, such as Ollama, LM Studio, MLX or vLLM. Benson is tuned best for Claude Haiku 5.5."
+                        : "Benson is tuned best for Claude Haiku 5.5."
+                )
             }
-            .pickerStyle(.segmented)
             .accessibilityLabel("Provider")
             .settingAnchor(SettingsIndex.provider)
             .onChange(of: appState.providerChoice) { _, _ in
                 cancelPendingKeyVerification()
+                openRouterSignIn.cancel()
                 keyStatusNote = ""
                 openRouterInput = ""
                 dismissFocus()
@@ -175,19 +145,16 @@ struct ModelKeysSettingsPage: View {
 
             switch appState.providerChoice {
             case .openRouter:
-                openRouterKeyRow
-                if !appState.hasOpenRouterKey, let url = URL(string: "https://openrouter.ai/settings/keys") {
-                    LabeledContent {
-                        Link("Get an OpenRouter key", destination: url)
-                    } label: {
-                        EmptyView()
-                    }
+                if !appState.hasOpenRouterKey {
+                    openRouterSignInRow
                 }
+                openRouterKeyRow
                 keyStatusRow(.main)
+                openRouterQuickPicks
                 OpenRouterModelPicker(selection: $appState.openRouterModelID, listHeight: 190)
                     .settingAnchor(SettingsIndex.openRouterModel)
             case .openAI:
-                SettingsRow(title: "Model", detail: "Benson is tuned best for Claude Haiku 5.5.") {
+                SettingsRow(title: "Model", detail: "The OpenAI model Benson uses.") {
                     SettingsStatusBadge(text: "GPT-6 Luna", tint: .secondary)
                 }
                 SettingsKeyRow(
@@ -209,6 +176,8 @@ struct ModelKeysSettingsPage: View {
                     }
                 )
                 keyStatusRow(.main)
+            case .custom:
+                EmptyView()
             default:
                 SettingsRow(title: "Model", detail: "The model Benson is tuned for.") {
                     SettingsStatusBadge(text: "Claude Haiku 5.5", tint: .accentColor)
@@ -238,9 +207,41 @@ struct ModelKeysSettingsPage: View {
         }
     }
 
+    /// The main way to connect OpenRouter: one browser approval instead of copying a key.
+    private var openRouterSignInRow: some View {
+        SettingsRow(
+            title: "Sign in with OpenRouter",
+            detail: openRouterSignIn.failureMessage ?? (openRouterSignIn.isWaiting
+                ? "Approve Benson in your browser. The new key goes to your Keychain."
+                : "Opens OpenRouter in your browser and saves a key for your account to your Keychain."),
+            detailTint: openRouterSignIn.failureMessage != nil ? .orange : nil,
+            entry: SettingsIndex.openRouterSignIn
+        ) {
+            if openRouterSignIn.isWaiting {
+                ProgressView()
+                    .controlSize(.small)
+                    .accessibilityLabel("Waiting for the browser")
+                Button("Cancel") { openRouterSignIn.cancel() }
+            } else {
+                Button("Sign In") { startOpenRouterSignIn() }
+                    .buttonStyle(.borderedProminent)
+            }
+        }
+    }
+
+    private func startOpenRouterSignIn() {
+        cancelPendingKeyVerification()
+        keyStatusNote = ""
+        openRouterInput = ""
+        dismissFocus()
+        openRouterSignIn.start { _ in
+            setNote("Signed in. OpenRouter key saved.", .main)
+        }
+    }
+
     private var openRouterKeyRow: some View {
         SettingsKeyRow(
-            title: "OpenRouter API key",
+            title: appState.hasOpenRouterKey ? "OpenRouter API key" : "Or paste a key",
             detail: "Stored in your Keychain and sent only to OpenRouter.",
             placeholder: "sk-or-v1-…",
             isSaved: appState.hasOpenRouterKey,
@@ -271,6 +272,30 @@ struct ModelKeysSettingsPage: View {
                 dismissFocus()
             }
         )
+    }
+
+    // MARK: - OpenRouter quick picks
+
+    private var openRouterQuickPicks: some View {
+        LabeledContent {
+            HStack(spacing: 5) {
+                ForEach(OpenRouterCatalog.quickPicks) { pick in
+                    let isSelected = appState.openRouterModelID.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() == pick.id
+                    Button(pick.title) {
+                        appState.openRouterModelID = pick.id
+                        dismissFocus()
+                    }
+                    .font(.system(size: 11, weight: isSelected ? .semibold : .regular))
+                    .buttonStyle(.bordered)
+                    .tint(isSelected ? Color.accentColor : nil)
+                    .controlSize(.small)
+                    .help(pick.prefersFastestProvider ? "\(pick.id), on the fastest provider" : pick.id)
+                    .accessibilityAddTraits(isSelected ? .isSelected : [])
+                }
+            }
+        } label: {
+            SettingLabel(title: "Quick pick", detail: "DeepSeek runs on the fastest provider that keeps no data.")
+        }
     }
 
     private func saveOpenAIKey() {
@@ -323,182 +348,74 @@ struct ModelKeysSettingsPage: View {
             }
             .pickerStyle(.segmented)
             .accessibilityLabel("Effort")
-            .help("How hard the model thinks before acting (you can also say it). The exact level is under Show advanced.")
+            .help("How hard the model thinks before acting. You can also say it, for example \u{201C}thorough effort\u{201D}.")
             .settingAnchor(SettingsIndex.effort)
         }
     }
 
     // MARK: - Advanced
 
-    private var effortNote: String {
-        if appState.providerChoice == .openAI {
-            return "On GPT-6 Luna, Lowest skips thinking (fastest), Low adds a little, and Max equals High."
+    private var coordinateDetail: String {
+        if appState.customCoordinateSpace == .auto {
+            let resolved = appState.customCoordinateSpace.resolved(
+                modelID: appState.customModelID,
+                baseURL: appState.customBaseURL
+            )
+            return "The scale the model answers clicks in. Auto is using \(resolved.shortLabel) for this model."
         }
-        if appState.providerChoice == .openRouter {
-            if OpenRouterCatalog.usesAnthropicMessagesAPI(modelID: appState.openRouterModelID) {
-                return "On Anthropic models via OpenRouter, Lowest and Low are the same (both use low). Medium is the first step up."
-            }
-            return "Lowest omits the reasoning setting. Low to High send it; Max sends High."
-        }
-        if appState.providerChoice == .custom {
-            return "Lowest omits the reasoning setting. Low to High send it; Max sends High."
-        }
-        return "On Anthropic, Lowest and Low are the same (both use low). Medium is the first step up."
+        return "The scale the model answers clicks in."
     }
 
-    private var exactEffortSection: some View {
-        Section("Effort") {
-            Picker(selection: $appState.reasoningEffort) {
-                ForEach(ReasoningEffortLevel.allCases) { level in
-                    Text(level.shortLabel).tag(level)
+    /// Only for a local or custom model: Auto already picks the scale by model family.
+    private var clickCoordinatesSection: some View {
+        Section("Local or custom model") {
+            Picker(selection: $appState.customCoordinateSpace) {
+                ForEach(ModelCoordinateSpace.allCases) { space in
+                    Text(space.shortLabel).tag(space)
                 }
             } label: {
-                SettingLabel(title: "Exact effort", detail: effortNote)
+                SettingLabel(title: "Click coordinates", detail: coordinateDetail)
             }
             .pickerStyle(.segmented)
-            .accessibilityLabel("Exact effort level")
-            .settingAnchor(SettingsIndex.exactEffort)
-
-            SettingsToggle(
-                title: "Boost effort when stuck",
-                detail: "Raises thinking to Medium for one step if a step stalls.",
-                isOn: $appState.autoEffortBump,
-                entry: SettingsIndex.autoBoostEffort
-            )
-            SettingsToggle(
-                title: "Deep model escalation",
-                detail: "Hands hard or stuck turns to Sonnet 5.5 or Sol. Off keeps every turn on the fast model.",
-                isOn: $appState.useDeepEscalation,
-                entry: SettingsIndex.deepEscalation
-            )
+            .help("Click coordinate scale for custom models. Auto picks 0-1000 for Gemini, Qwen3+, Holo, and GUI-Owl; 0-1 for Moondream; exact pixels otherwise.")
+            .accessibilityLabel("Click coordinates")
+            .settingAnchor(SettingsIndex.clickCoordinates)
         }
     }
 
-    private var speedSection: some View {
-        Section("Speed") {
-            SettingsToggle(
-                title: "Speculative open-mic overlap",
-                detail: "Starts the model while open-mic speech is still being checked (about 120-170 ms faster).",
-                isOn: $appState.useSpeculativeTriageOverlap,
-                entry: SettingsIndex.speculativeOverlap
-            )
-            SettingsToggle(
-                title: "Trim long accessibility lists",
-                detail: "Sends the controls that matter to the command, not every one on screen. The focused one and any you name always go.",
-                isOn: $appState.trimAccessibilityList,
-                entry: SettingsIndex.trimAccessibilityList
-            )
-            if appState.providerChoice == .openAI {
+    /// The one option that only matters for the provider in use, shown only for it.
+    @ViewBuilder
+    private var providerOptionSection: some View {
+        switch appState.providerChoice {
+        case .openAI:
+            Section("OpenAI") {
                 SettingsToggle(
-                    title: "OpenAI fast mode",
-                    detail: "Uses service_tier: fast on OpenAI (about 2x the token cost).",
-                    isOn: $appState.useOpenAIFastMode,
-                    entry: SettingsIndex.openAIFastMode
-                )
-                SettingsToggle(
-                    title: "OpenAI WebSocket mode (Beta)",
-                    detail: "Keeps one connection open with store: false, and falls back to REST.",
-                    isOn: $appState.useOpenAIWebSocket,
-                    entry: SettingsIndex.openAIWebSocket
+                    title: "GPT-6.1 Terra for screenshots",
+                    detail: "Stronger vision on steps with a screenshot, at about 10 times the token price of GPT-6 Luna.",
+                    isOn: $appState.openAIUseTerraForVision,
+                    entry: SettingsIndex.openAITerra
                 )
             }
-        }
-    }
-
-    private var screenshotsSection: some View {
-        Section("Screenshots") {
-            SettingsToggle(
-                title: "Crop screenshots to the active window",
-                detail: "Faster and about 40% cheaper. Off sends the full display for more context.",
-                isOn: $appState.preferActiveWindowCrop,
-                entry: SettingsIndex.cropToActiveWindow
-            )
-            LabeledContent {
-                HStack(spacing: 6) {
-                    Text("\(appState.screenshotHistoryTurns)")
-                        .monospacedDigit()
-                        .foregroundStyle(.secondary)
-                        .accessibilityHidden(true)
-                    Stepper(
-                        "Screenshots kept in context",
-                        value: $appState.screenshotHistoryTurns,
-                        in: 1...10
+        case .anthropic, .auto:
+            Section("Anthropic") {
+                SettingsToggle(
+                    title: "Server-side web search",
+                    detail: "Experimental. Search results arrive in the same reply for $10 per 1,000 searches on top of tokens. Benson's own search works without it.",
+                    isOn: $appState.anthropicServerWebSearch,
+                    entry: SettingsIndex.serverWebSearch
+                )
+            }
+        case .openRouter, .custom:
+            if SettingsIndex.usesNonClaudeModel(provider: appState.providerChoice, openRouterModelID: appState.openRouterModelID) {
+                Section("Models other than Claude") {
+                    SettingsToggle(
+                        title: "Numbered marks",
+                        detail: "Experimental. Labels controls on screenshots so this model can click by number.",
+                        isOn: $appState.numberedMarksForCustomModels,
+                        entry: SettingsIndex.numberedMarks
                     )
-                    .labelsHidden()
-                    .accessibilityValue("\(appState.screenshotHistoryTurns)")
                 }
-            } label: {
-                SettingLabel(
-                    title: "Screenshots kept in context",
-                    detail: "Keep the last \(appState.screenshotHistoryTurns) screenshot\(appState.screenshotHistoryTurns == 1 ? "" : "s") in the conversation."
-                )
             }
-            .settingAnchor(SettingsIndex.screenshotHistory)
-            SettingsToggle(
-                title: "Screenshot on every turn",
-                detail: "Sends a screenshot with each step, not only in browsers and chat apps. Off uses fewer image tokens.",
-                isOn: $appState.screenshotEveryTurn,
-                entry: SettingsIndex.screenshotEveryTurn
-            )
-            SettingsToggle(
-                title: "Skip the screenshot when opening a site or app",
-                detail: "\"Open YouTube and ...\" starts without a picture of the screen it is about to leave. The next step sees the opened page.",
-                isOn: $appState.skipNavigationScreenshot,
-                entry: SettingsIndex.skipNavigationScreenshot
-            )
-            SettingsToggle(
-                title: "Drop earlier commands' screenshots",
-                detail: "A new command sends only its own screenshots. What earlier commands said and did stays in the conversation.",
-                isOn: $appState.dropEarlierCommandScreenshots,
-                entry: SettingsIndex.dropEarlierCommandScreenshots
-            )
-            SettingsToggle(
-                title: "High-resolution screenshots",
-                detail: "Experimental. Native resolution on Claude models: sharper small text, bigger uploads. Compare timings in the log.",
-                isOn: $appState.highResScreenshots,
-                entry: SettingsIndex.highResScreenshots
-            )
-            SettingsToggle(
-                title: "OpenAI: GPT-6.1 Terra for screenshots",
-                detail: "Stronger vision on the OpenAI route, at about 10x the token price of Luna.",
-                isOn: $appState.openAIUseTerraForVision,
-                entry: SettingsIndex.openAITerra
-            )
-            SettingsToggle(
-                title: "Numbered marks for custom models",
-                detail: "Experimental. Labels controls on screenshots so non-Claude models can click by number.",
-                isOn: $appState.numberedMarksForCustomModels,
-                entry: SettingsIndex.numberedMarks
-            )
-        }
-    }
-
-    private var accuracySection: some View {
-        Section("Accuracy") {
-            SettingsToggle(
-                title: "Check finished tasks",
-                detail: "After a change, looks for the text that proves it worked and tells you if it is missing (local, free).",
-                isOn: $appState.verifyCompletionLocally,
-                entry: SettingsIndex.checkFinishedTasks
-            )
-            SettingsToggle(
-                title: "Ask the model to double-check",
-                detail: "Experimental. One extra small model call per task when there is nothing to look for locally.",
-                isOn: $appState.modelCompletionCheck,
-                entry: SettingsIndex.doubleCheck
-            )
-            SettingsToggle(
-                title: "Snap near-miss clicks",
-                detail: "Moves a click that lands within 10 points of a button or field onto it.",
-                isOn: $appState.snapNearMissClicks,
-                entry: SettingsIndex.snapNearMissClicks
-            )
-            SettingsToggle(
-                title: "Anthropic: server-side web search",
-                detail: "Experimental. Results arrive in the same reply for $10 per 1,000 searches; local search stays as the fallback.",
-                isOn: $appState.anthropicServerWebSearch,
-                entry: SettingsIndex.serverWebSearch
-            )
         }
     }
 
@@ -569,18 +486,12 @@ struct ModelKeysSettingsPage: View {
         } header: {
             Text("Helper keys")
         } footer: {
-            Text("Optional keys that make Benson faster and more accurate. Each one stays in your Keychain.")
+            Text("Optional keys that make Benson faster and more accurate. With one saved, Benson also starts the model while it checks open-mic speech. Each key stays in your Keychain.")
                 .foregroundStyle(.secondary)
         }
     }
 
     // MARK: - Custom endpoint key handlers
-
-    private func customToggleChanged(_ enabled: Bool) {
-        cancelPendingKeyVerification()
-        keyStatusNote = ""
-        appState.providerChoice = enabled ? .custom : .anthropic
-    }
 
     private func saveCustomKey() {
         let savedKey = customKeyInput.trimmingCharacters(in: .whitespacesAndNewlines)

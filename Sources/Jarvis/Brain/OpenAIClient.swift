@@ -11,7 +11,7 @@ public final class OpenAIClient: JarvisLLMClient, @unchecked Sendable {
 
     private static let endpointURL = URL(string: "https://api.openai.com/v1/responses")!
     fileprivate static let webSocketURL = URL(string: "wss://api.openai.com/v1/responses")!
-    private static let defaultImageDetail = "original"
+    static let defaultImageDetail = "auto"
 
     private struct ClientConfig: Sendable {
         var useFastMode: Bool = false
@@ -120,16 +120,18 @@ public final class OpenAIClient: JarvisLLMClient, @unchecked Sendable {
             throw LLMClientError.httpError(status, errText)
         }
 
-        let parsed = try parseResponsesAPIResponse(finalData ?? Data(), modelID: payload.modelID, fastMode: fastMode)
+        let parsed = try parseResponsesAPIResponseDetailed(finalData ?? Data(), modelID: payload.modelID, fastMode: fastMode)
         let elapsed = start.duration(to: clock.now)
         let ms = Int(Double(elapsed.components.seconds) * 1000.0 + Double(elapsed.components.attoseconds) / 1e15)
 
-        return LLMResponseResult(
+        var result = LLMResponseResult(
             plan: parsed.plan,
             latencyMs: ms,
             modelUsed: payload.modelID,
             usage: parsed.usage
         )
+        result.repliedWithoutTool = parsed.repliedWithoutTool
+        return result
     }
 
     public func executePlanStreaming(
@@ -173,16 +175,19 @@ public final class OpenAIClient: JarvisLLMClient, @unchecked Sendable {
                     imageDetailOverride: currentDetail,
                     client: self,
                     onActionReady: onActionReady,
-                    onSayDelta: onSayDelta
+                    onSayDelta: onSayDelta,
+                    onIgnoreKnown: onIgnoreKnown
                 )
                 let elapsed = start.duration(to: clock.now)
                 let ms = Int(Double(elapsed.components.seconds) * 1000.0 + Double(elapsed.components.attoseconds) / 1e15)
-                return LLMResponseResult(
+                var result = LLMResponseResult(
                     plan: parsed.plan,
                     latencyMs: ms,
                     modelUsed: payload.modelID,
                     usage: parsed.usage
                 )
+                result.repliedWithoutTool = parsed.repliedWithoutTool
+                return result
             } catch is CancellationError {
                 resetWebSocketSession()
                 throw CancellationError()
@@ -308,7 +313,7 @@ public final class OpenAIClient: JarvisLLMClient, @unchecked Sendable {
 
             let parsed = try accumulator.finalize(using: self, modelID: payload.modelID, fastMode: fastMode)
             trace.setUsage(parsed.usage)
-            trace.setToolCall(.valid)
+            trace.setToolCall(parsed.repliedWithoutTool ? .textOnly : .valid)
             let elapsed = start.duration(to: clock.now)
             let ms = Int(Double(elapsed.components.seconds) * 1000.0 + Double(elapsed.components.attoseconds) / 1e15)
 
@@ -318,6 +323,7 @@ public final class OpenAIClient: JarvisLLMClient, @unchecked Sendable {
                 modelUsed: payload.modelID,
                 usage: parsed.usage
             )
+            result.repliedWithoutTool = parsed.repliedWithoutTool
             result.trace = trace.finish()
             return result
         } catch {
@@ -629,7 +635,8 @@ public final class OpenAIClient: JarvisLLMClient, @unchecked Sendable {
     }
 
     public func parseResponsesAPIResponse(_ data: Data, modelID: String) throws -> (plan: ModelPlanResponse, usage: LLMTokenUsage?) {
-        try parseResponsesAPIResponse(data, modelID: modelID, fastMode: false)
+        let detailed = try parseResponsesAPIResponseDetailed(data, modelID: modelID, fastMode: false)
+        return (detailed.plan, detailed.usage)
     }
 
     fileprivate func parseResponsesAPIResponse(
@@ -637,6 +644,15 @@ public final class OpenAIClient: JarvisLLMClient, @unchecked Sendable {
         modelID: String,
         fastMode: Bool
     ) throws -> (plan: ModelPlanResponse, usage: LLMTokenUsage?) {
+        let detailed = try parseResponsesAPIResponseDetailed(data, modelID: modelID, fastMode: fastMode)
+        return (detailed.plan, detailed.usage)
+    }
+
+    func parseResponsesAPIResponseDetailed(
+        _ data: Data,
+        modelID: String,
+        fastMode: Bool = false
+    ) throws -> (plan: ModelPlanResponse, usage: LLMTokenUsage?, repliedWithoutTool: Bool) {
         guard let root = try JSONSerialization.jsonObject(with: data) as? [String: Any] else {
             throw LLMClientError.invalidResponse("Root is not JSON object")
         }
@@ -647,7 +663,7 @@ public final class OpenAIClient: JarvisLLMClient, @unchecked Sendable {
             for item in output {
                 if (item["type"] as? String) == "function_call",
                    let args = item["arguments"] as? String {
-                    return (try JarvisPrompts.decodePlan(from: args), usage)
+                    return (try JarvisPrompts.decodePlan(from: args), usage, false)
                 }
             }
             var refusalTexts: [String] = []
@@ -677,9 +693,9 @@ public final class OpenAIClient: JarvisLLMClient, @unchecked Sendable {
                     for part in content {
                         if let txt = part["text"] as? String, !txt.isEmpty {
                             if let decoded = try? JarvisPrompts.decodePlan(from: txt) {
-                                return (decoded, usage)
+                                return (decoded, usage, false)
                             }
-                            return (ModelPlanResponse(say: txt, actions: [], done: true), usage)
+                            return (ModelPlanResponse(say: txt, actions: [], done: true), usage, true)
                         }
                     }
                 }
@@ -688,9 +704,9 @@ public final class OpenAIClient: JarvisLLMClient, @unchecked Sendable {
 
         if let outText = root["output_text"] as? String, !outText.isEmpty {
             if let decoded = try? JarvisPrompts.decodePlan(from: outText) {
-                return (decoded, usage)
+                return (decoded, usage, false)
             }
-            return (ModelPlanResponse(say: outText, actions: [], done: true), usage)
+            return (ModelPlanResponse(say: outText, actions: [], done: true), usage, true)
         }
 
         throw LLMClientError.invalidResponse("No function_call or output text in Responses API payload")
@@ -838,9 +854,10 @@ struct ResponsesStreamAccumulator {
         using client: OpenAIClient,
         modelID: String,
         fastMode: Bool
-    ) throws -> (plan: ModelPlanResponse, usage: LLMTokenUsage?) {
+    ) throws -> (plan: ModelPlanResponse, usage: LLMTokenUsage?, repliedWithoutTool: Bool) {
         var resolvedUsage = usage
         let plan: ModelPlanResponse
+        var repliedWithoutTool = false
         if !argBuffer.isEmpty {
             plan = try JarvisPrompts.decodePlan(from: argBuffer)
         } else if sawRefusal {
@@ -848,23 +865,34 @@ struct ResponsesStreamAccumulator {
         } else if let completedObj,
                   let data = try? JSONSerialization.data(withJSONObject: completedObj) {
             do {
-                let parsed = try client.parseResponsesAPIResponse(data, modelID: modelID, fastMode: fastMode)
+                let parsed = try client.parseResponsesAPIResponseDetailed(data, modelID: modelID, fastMode: fastMode)
                 plan = parsed.plan
+                repliedWithoutTool = parsed.repliedWithoutTool
                 if resolvedUsage == nil { resolvedUsage = parsed.usage }
             } catch let refusalErr as LLMClientError {
                 if case .refusal = refusalErr { throw refusalErr }
                 if !textBuffer.isEmpty {
-                    plan = (try? JarvisPrompts.decodePlan(from: textBuffer)) ?? ModelPlanResponse(say: textBuffer, actions: [], done: true)
+                    if let decoded = try? JarvisPrompts.decodePlan(from: textBuffer) {
+                        plan = decoded
+                    } else {
+                        plan = ModelPlanResponse(say: textBuffer, actions: [], done: true)
+                        repliedWithoutTool = true
+                    }
                 } else {
                     throw refusalErr
                 }
             }
         } else if !textBuffer.isEmpty {
-            plan = (try? JarvisPrompts.decodePlan(from: textBuffer)) ?? ModelPlanResponse(say: textBuffer, actions: [], done: true)
+            if let decoded = try? JarvisPrompts.decodePlan(from: textBuffer) {
+                plan = decoded
+            } else {
+                plan = ModelPlanResponse(say: textBuffer, actions: [], done: true)
+                repliedWithoutTool = true
+            }
         } else {
             throw LLMClientError.invalidResponse("Empty OpenAI streaming response")
         }
-        return (plan, resolvedUsage)
+        return (plan, resolvedUsage, repliedWithoutTool)
     }
 }
 
@@ -1062,8 +1090,9 @@ private actor OpenAIWebSocketSession {
         imageDetailOverride: String,
         client: OpenAIClient,
         onActionReady: @escaping @Sendable (ActionStep) -> Void,
-        onSayDelta: @escaping @Sendable (String) -> Void
-    ) async throws -> (plan: ModelPlanResponse, usage: LLMTokenUsage?) {
+        onSayDelta: @escaping @Sendable (String) -> Void,
+        onIgnoreKnown: @escaping @Sendable (Bool) -> Void = { _ in }
+    ) async throws -> (plan: ModelPlanResponse, usage: LLMTokenUsage?, repliedWithoutTool: Bool) {
         // Never interleave concurrent turns on a single WebSocket; let callers fall back to REST SSE.
         guard !inFlight else {
             throw WebSocketFallbackError(underlying: URLError(.resourceUnavailable), alreadyEmittedOutput: false)
@@ -1119,6 +1148,7 @@ private actor OpenAIWebSocketSession {
         }
 
         var accumulator = ResponsesStreamAccumulator()
+        accumulator.onIgnoreKnown = onIgnoreKnown
         let cancelSlot = self.slot
 
         do {

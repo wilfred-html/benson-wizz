@@ -109,7 +109,7 @@ public sealed class TrayIconManager : IDisposable
         if (!wakeEnabled)
         {
             dotColor = Drawing.Color.FromArgb(142, 142, 147); // Muted gray
-            tip = "Benson \u2014 Listening paused";
+            tip = "Benson: Listening paused";
         }
         else
         {
@@ -117,29 +117,29 @@ public sealed class TrayIconManager : IDisposable
             {
                 case JarvisPhase.Listening:
                     dotColor = Drawing.Color.FromArgb(58, 199, 255); // Cyan
-                    tip = "Benson \u2014 Listening";
+                    tip = "Benson: Listening";
                     break;
                 case JarvisPhase.Thinking:
                     dotColor = Drawing.Color.FromArgb(130, 142, 255); // Indigo
-                    tip = "Benson \u2014 Thinking";
+                    tip = "Benson: Thinking";
                     break;
                 case JarvisPhase.Acting:
                     dotColor = Drawing.Color.FromArgb(46, 148, 255); // Azure
-                    tip = "Benson \u2014 Working";
+                    tip = "Benson: Working";
                     break;
                 case JarvisPhase.Confirming:
                     dotColor = Drawing.Color.FromArgb(255, 179, 64); // Amber
-                    tip = "Benson \u2014 Confirm action";
+                    tip = "Benson: Waiting for you";
                     break;
                 case JarvisPhase.Error:
                     dotColor = Drawing.Color.FromArgb(255, 82, 82); // Red
-                    tip = "Benson \u2014 Error";
+                    tip = "Benson: Error";
                     break;
                 default:
                     dotColor = awake
                         ? Drawing.Color.FromArgb(56, 208, 118)  // Bright green (awake session)
                         : Drawing.Color.FromArgb(48, 180, 96);  // Green (standby)
-                    tip = awake ? "Benson \u2014 Active session" : "Benson \u2014 Standby";
+                    tip = awake ? "Benson: Active session" : "Benson: Standby";
                     break;
             }
         }
@@ -172,38 +172,18 @@ public sealed class TrayIconManager : IDisposable
 
             if (_baseIcon is not null)
             {
-                g.DrawIcon(_baseIcon, new Drawing.Rectangle(1, 1, 29, 29));
-                if (dimmed)
-                {
-                    using var veil = new Drawing.SolidBrush(Drawing.Color.FromArgb(90, 18, 20, 26));
-                    g.FillEllipse(veil, 1, 1, 29, 29);
-                }
+                using var picture = _baseIcon.ToBitmap();
+                using var fade = new Drawing.Imaging.ImageAttributes();
+                fade.SetColorMatrix(new Drawing.Imaging.ColorMatrix { Matrix33 = dimmed ? 0.5f : 1f });
+                g.DrawImage(picture, new Drawing.Rectangle(0, 0, 32, 32), 0, 0, picture.Width, picture.Height, Drawing.GraphicsUnit.Pixel, fade);
             }
             else
             {
-                using var bgBrush = new Drawing.SolidBrush(Drawing.Color.FromArgb(dimmed ? 190 : 245, 18, 22, 30));
-                g.FillEllipse(bgBrush, 1, 1, 29, 29);
-
-                using var orbBrush = new Drawing2D.LinearGradientBrush(
-                    new Drawing.Point(4, 4),
-                    new Drawing.Point(27, 27),
-                    dimmed ? Drawing.Color.FromArgb(140, 150, 165) : Drawing.Color.FromArgb(110, 210, 255),
-                    dimmed ? Drawing.Color.FromArgb(85, 92, 104) : Drawing.Color.FromArgb(32, 118, 248));
-                g.FillEllipse(orbBrush, 6, 6, 19, 19);
-
-                using var ringPen = new Drawing.Pen(Drawing.Color.FromArgb(70, 255, 255, 255), 1.4f);
-                g.DrawEllipse(ringPen, 2, 2, 27, 27);
-
-                // Minimal tilted pointer glyph inside orb
-                Drawing.PointF[] ptr =
-                [
-                    new(12.2f, 10.6f),
-                    new(20.6f, 14.3f),
-                    new(16.9f, 16.0f),
-                    new(15.1f, 19.8f)
-                ];
-                using var ptrBrush = new Drawing.SolidBrush(Drawing.Color.FromArgb(235, 14, 28, 48));
-                g.FillPolygon(ptrBrush, ptr);
+                // The icon file is missing: a plain disc and pointer.
+                using var disc = new Drawing.SolidBrush(Drawing.Color.FromArgb(dimmed ? 128 : 255, 15, 116, 245));
+                g.FillEllipse(disc, 1, 1, 30, 30);
+                using var pointer = new Drawing.SolidBrush(Drawing.Color.FromArgb(dimmed ? 128 : 255, 255, 255, 255));
+                g.FillPolygon(pointer, [new Drawing.PointF(9, 9), new(26, 15), new(18.5f, 18.5f), new(15, 26)]);
             }
 
             // Bottom-right status indicator dot with dark cutout ring

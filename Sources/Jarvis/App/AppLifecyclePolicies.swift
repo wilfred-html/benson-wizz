@@ -69,6 +69,36 @@ public enum ParakeetResidency {
     }
 }
 
+/// When the live screen stream runs (and with it the macOS recording indicator). It used to keep running for up to
+/// five minutes after Benson went dormant, with OCR on every changed frame. Now:
+/// - Dormant: stopped at once.
+/// - Awake and listening, thinking, acting or asking: running, and preparing changed frames (OCR for the privacy
+///   mask) so the first screenshot is ready.
+/// - Awake but idle: kept warm for at most `warmSeconds`, with no background OCR, then stopped until Benson is
+///   needed again.
+public enum ScreenCaptureResidency {
+    public static let warmSeconds: Double = 30
+
+    public enum Decision: Equatable, Sendable {
+        /// Run the stream and prepare changed frames in the background.
+        case run
+        /// Keep a running stream (no background OCR) for at most this long, and start none.
+        case warmFor(seconds: Double)
+        case stopNow
+    }
+
+    public static func decide(isSessionAwake: Bool, phase: JarvisPhase, hasRunningTask: Bool) -> Decision {
+        if hasRunningTask { return .run }
+        switch phase {
+        case .listening, .thinking, .acting, .confirming:
+            // Working (a typed command while dormant included).
+            return .run
+        case .sleeping, .error:
+            return isSessionAwake ? .warmFor(seconds: warmSeconds) : .stopNow
+        }
+    }
+}
+
 /// Ad-hoc signed builds get a new code identity on every update, so the Accessibility and Screen
 /// Recording switches in System Settings still look on but no longer apply to the new copy.
 /// Nothing in the app used to explain that.

@@ -45,7 +45,7 @@ final class AgentCorePauseTests: XCTestCase {
     }
 
     func testPausedLabelIsInThePillVocabularyAndHasNoEmDash() {
-        XCTAssertEqual(PausePolicy.pausedStatusLabel, "Paused, you moved the mouse")
+        XCTAssertEqual(PausePolicy.pausedStatusLabel, "Paused")
         XCTAssertTrue(StatusPillController.allowedActingLabels.contains(PausePolicy.pausedStatusLabel))
         XCTAssertEqual(
             StatusPillController.resolvedStatusTitle(
@@ -56,7 +56,7 @@ final class AgentCorePauseTests: XCTestCase {
                 isGuideActive: false,
                 guideProgressLabel: ""
             ),
-            "Paused, you moved the mouse"
+            "Paused"
         )
         XCTAssertFalse(PausePolicy.pausedStatusLabel.contains("\u{2014}"))
         XCTAssertFalse(PausePolicy.resumeNote.contains("\u{2014}"))

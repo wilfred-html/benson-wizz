@@ -8,7 +8,7 @@
     <AllowUnsafeBlocks>true</AllowUnsafeBlocks>
     <RootNamespace>Benson.Linux</RootNamespace>
     <AssemblyName>Benson</AssemblyName>
-    <Version>0.5.14</Version>
+    <Version>0.5.99</Version>
     <Product>Benson</Product>
     <Company>Kenvero Works</Company>
     <Description>Linux voice and vision desktop agent</Description>
@@ -45,7 +45,7 @@
   </ItemGroup>
 
   <ItemGroup>
-    <AvaloniaResource Include="..\..\..\docs\icon.png" Link="Assets\icon.png" />
+    <AvaloniaResource Include="..\..\resources\tray.png" Link="Assets\tray.png" />
   </ItemGroup>
 
   <ItemGroup>
@@ -67,7 +67,7 @@
       <CopyToPublishDirectory>PreserveNewest</CopyToPublishDirectory>
       <ExcludeFromSingleFile>true</ExcludeFromSingleFile>
     </Content>
-    <Content Include="../../../docs/icon.png">
+    <Content Include="../../resources/icon.png">
       <Link>Resources/benson.png</Link>
       <CopyToOutputDirectory>PreserveNewest</CopyToOutputDirectory>
       <CopyToPublishDirectory>PreserveNewest</CopyToPublishDirectory>

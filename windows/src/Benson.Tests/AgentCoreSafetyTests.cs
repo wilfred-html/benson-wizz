@@ -287,7 +287,7 @@ public sealed class AgentCoreSafetyTests
 
         await Task.Delay(40);
         Assert.That(waitTask.IsCompleted, Is.False);
-        gate.ResolveConfirmation(approved: true, allowSession: false);
+        gate.ResolveConfirmation(approved: true);
         Assert.That(await waitTask, Is.True);
         Assert.That(spoken, Has.Count.EqualTo(2));
     }

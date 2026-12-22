@@ -16,6 +16,14 @@ public enum Tier0Phrases {
 
     private static let edgeTrim = CharacterSet.whitespacesAndNewlines.union(CharacterSet(charactersIn: ".!?,;:"))
 
+    /// The name in a command that only opens or goes to one thing ("open critter"), nil for anything longer. Misheard
+    /// names in these are settled by `NameMatcher`, and only there.
+    public static func namedTarget(fromCommand command: String) -> String? {
+        guard let target = openTarget(fromCommand: command), (1...4).contains(target.split(separator: " ").count),
+              !JarvisOrchestrator.looksLikeMultiStepGoal(target) else { return nil }
+        return target
+    }
+
     /// The site or app named by an instant-open command, with articles, a trailing "app" / "tab" / "website" /
     /// "site" and trailing courtesy words removed, or nil when the command does not start with an open verb.
     /// `command` should already have leading fillers and polite leads removed. Matching the result against known

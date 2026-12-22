@@ -42,7 +42,7 @@ internal sealed class TrayController : IDisposable
         };
         try
         {
-            using var stream = AssetLoader.Open(new Uri("avares://Benson/Assets/icon.png"));
+            using var stream = AssetLoader.Open(new Uri("avares://Benson/Assets/tray.png"));
             _icon.Icon = new WindowIcon(stream);
         }
         catch

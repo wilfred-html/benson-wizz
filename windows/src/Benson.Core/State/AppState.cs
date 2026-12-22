@@ -192,7 +192,6 @@ public sealed class AppState : INotifyPropertyChanged
     private CancellationTokenSource? _cursorHideCts;
     private CancellationTokenSource? _undoHideCts;
     private CancellationTokenSource? _drawingsHideCts;
-    private CancellationTokenSource? _demoCts;
     private DateTimeOffset _drawingsFadeAt = DateTimeOffset.MinValue;
     private bool _isReplyHoverPaused;
     private double _lastReplyAutoHideSeconds = 6.0;
@@ -222,14 +221,10 @@ public sealed class AppState : INotifyPropertyChanged
             _settings.OpenRouterModelId = OpenRouterCatalog.DefaultModel;
         _isWakeListeningEnabled = ListeningPersistencePolicy.ResolveInitialListeningEnabled(_settings);
         _isEarlybirdAvailable = earlybirdAvailable;
-        if (!earlybirdAvailable && _settings.SttMode == STTProviderMode.Earlybird)
-            _settings.SttMode = STTProviderMode.WindowsLocal;
-        _parakeetModelChoice = ResolveDefaultParakeetChoice(
-            _settings.ParakeetModelChoice,
-            BensonPaths.IsParakeetModelInstalled(ParakeetModelChoice.EnglishV2),
-            BensonPaths.IsParakeetModelInstalled(ParakeetModelChoice.MultilingualV3),
-            System.Globalization.CultureInfo.CurrentUICulture.Name);
+        _preferredSpeechLanguages = SpeechLanguagePlan.SystemPreferredLanguages();
+        _parakeetModelChoice = ResolveParakeetModelChoice();
         _monthlyUsageStats = RollingUsageLedger.Aggregate(_settings.MonthlyUsageBuckets);
+        SensitiveSiteGuard.Shared.UpdateUserEntries(ExcludedEntries());
         RefreshSecretStatus();
     }
 
@@ -427,7 +422,17 @@ public sealed class AppState : INotifyPropertyChanged
     public string ParakeetStatusNote { get => _parakeetStatusNote; set => SetField(ref _parakeetStatusNote, value); }
 
     private bool _isEarlybirdAvailable;
-    public bool IsEarlybirdAvailable { get => _isEarlybirdAvailable; set => SetField(ref _isEarlybirdAvailable, value); }
+    public bool IsEarlybirdAvailable
+    {
+        get => _isEarlybirdAvailable;
+        set
+        {
+            if (!SetField(ref _isEarlybirdAvailable, value)) return;
+            OnPropertyChanged(nameof(SttMode));
+            OnPropertyChanged(nameof(UsesSystemSpeechForCommands));
+            OnPropertyChanged(nameof(NeedsParakeet));
+        }
+    }
 
     private bool _isEarlybirdLoadedInRam;
     public bool IsEarlybirdLoadedInRam { get => _isEarlybirdLoadedInRam; set => SetField(ref _isEarlybirdLoadedInRam, value); }
@@ -460,7 +465,6 @@ public sealed class AppState : INotifyPropertyChanged
     private bool _hasCustomKey; public bool HasCustomKey { get => _hasCustomKey; private set => SetField(ref _hasCustomKey, value); }
     private bool _hasJevKey; public bool HasJevKey { get => _hasJevKey; private set => SetField(ref _hasJevKey, value); }
     private bool _hasGeminiDecisionKey; public bool HasGeminiDecisionKey { get => _hasGeminiDecisionKey; private set => SetField(ref _hasGeminiDecisionKey, value); }
-    private bool _hasGroqKey; public bool HasGroqKey { get => _hasGroqKey; private set => SetField(ref _hasGroqKey, value); }
 
     public bool HasAnyPrimaryKey => HasAnthropicKey || HasOpenAIKey || HasOpenRouterKey || HasCustomKey;
 
@@ -474,40 +478,11 @@ public sealed class AppState : INotifyPropertyChanged
         : (HasAnthropicKey || HasOpenAIKey || HasCustomKey || HasKeylessLocalCustomEndpoint);
 
     /// <summary>
-    /// Returns true when required default voice-pack models are still missing for the chosen STT mode.
-    /// <summary>
-    /// Picks the best default Parakeet model without forcing existing v3 upgraders to re-download.
+    /// Returns true when voice-pack downloads are still missing: Silero speech detection (always on) and, unless
+    /// commands go to the system speech engine, the Parakeet voice pack.
     /// </summary>
-    public static ParakeetModelChoice ResolveDefaultParakeetChoice(
-        ParakeetModelChoice? saved,
-        bool hasV2Cached,
-        bool hasV3Cached,
-        string? preferredLanguage)
-    {
-        if (saved is { } s && Enum.IsDefined(s)) return s;
-        if (hasV3Cached && !hasV2Cached) return ParakeetModelChoice.MultilingualV3;
-        if (hasV2Cached) return ParakeetModelChoice.EnglishV2;
-        var lang = (preferredLanguage ?? string.Empty).Trim().ToLowerInvariant();
-        if (lang.Length > 0 && !lang.StartsWith("en", StringComparison.Ordinal))
-            return ParakeetModelChoice.MultilingualV3;
-        return ParakeetModelChoice.EnglishV2;
-    }
-
-    /// <summary>
-    /// Returns true when required voice-pack downloads are still missing for the active STT and VAD settings.
-    /// Earlybird and Parakeet require Parakeet; Windows Speech and cloud modes do not.
-    /// Silero VAD is only required when Smart Speech Detection (<paramref name="useSileroVad"/>) is enabled.
-    /// </summary>
-    public static bool NeedsVoicePack(
-        STTProviderMode sttMode,
-        bool isParakeetInstalled,
-        bool isSileroVadInstalled,
-        bool useSileroVad = true)
-    {
-        bool needsSilero = useSileroVad && !isSileroVadInstalled;
-        bool needsParakeet = sttMode.RequiresParakeet() && !isParakeetInstalled;
-        return needsSilero || needsParakeet;
-    }
+    public static bool NeedsVoicePack(bool needsParakeet, bool isParakeetInstalled, bool isSileroVadInstalled) =>
+        !isSileroVadInstalled || (needsParakeet && !isParakeetInstalled);
 
     /// <summary>
     /// Returns the onboarding step to open automatically on launch (0 = welcome, 2 = voice pack), or null.
@@ -529,7 +504,6 @@ public sealed class AppState : INotifyPropertyChanged
         HasCustomKey = _secrets.Exists(SecretAccount.Custom);
         HasJevKey = _secrets.Exists(SecretAccount.Jev);
         HasGeminiDecisionKey = _secrets.Exists(SecretAccount.GeminiDecision);
-        HasGroqKey = _secrets.Exists(SecretAccount.Groq);
         OnPropertyChanged(nameof(HasAnyPrimaryKey));
         OnPropertyChanged(nameof(HasUsablePrimaryProvider));
     }
@@ -557,7 +531,21 @@ public sealed class AppState : INotifyPropertyChanged
             }
         }
     }
-    public ReasoningEffortLevel ReasoningEffort { get => _settings.ReasoningEffort; set { if (_settings.ReasoningEffort != value) { _settings.ReasoningEffort = value; Persist(); OnPropertyChanged(); } } }
+    /// <summary>Fast, Balanced or Thorough. Any other level is folded into the nearest of the three, so a spoken
+    /// "max effort" lands on Thorough.</summary>
+    public ReasoningEffortLevel ReasoningEffort
+    {
+        get => _settings.ReasoningEffort;
+        set
+        {
+            var v = value.Folded();
+            if (_settings.ReasoningEffort == v) return;
+            _settings.ReasoningEffort = v;
+            Persist();
+            OnPropertyChanged();
+            OnPropertyChanged(nameof(UseDeepEscalation));
+        }
+    }
     public string WakeWord { get => _settings.WakeWord; set { var v = string.IsNullOrWhiteSpace(value) ? "benson" : value.Trim(); if (_settings.WakeWord != v) { _settings.WakeWord = v; Persist(); OnPropertyChanged(); } } }
     public bool UpdateQuestionAsked { get => _settings.UpdateQuestionAsked; set { if (_settings.UpdateQuestionAsked != value) { _settings.UpdateQuestionAsked = value; Persist(); OnPropertyChanged(); } } }
     public bool UpdatesAutomatically { get => _settings.UpdatesAutomatically; set { if (_settings.UpdatesAutomatically != value) { _settings.UpdatesAutomatically = value; Persist(); OnPropertyChanged(); } } }
@@ -574,55 +562,52 @@ public sealed class AppState : INotifyPropertyChanged
             if (value == DarianVoiceChoice.Off) VoiceReplyDisabled?.Invoke();
         }
     }
-    public STTProviderMode SttMode { get => _settings.SttMode; set { if (_settings.SttMode != value) { _settings.SttMode = value; Persist(); OnPropertyChanged(); } } }
-    private ParakeetModelChoice _parakeetModelChoice = ParakeetModelChoice.EnglishV2;
-    public ParakeetModelChoice ParakeetModelChoice
+    public bool BackgroundModeEnabled { get => _settings.BackgroundModeEnabled; set { if (_settings.BackgroundModeEnabled != value) { _settings.BackgroundModeEnabled = value; Persist(); OnPropertyChanged(); } } }
+    /// <summary>The Hidden apps and sites list: app names and site hosts, comma separated. Privacy Shield is always
+    /// on, so the list always applies; its sites are also hidden in the browser (see <see cref="SensitiveSiteGuard"/>).</summary>
+    public string ExcludedPrivacyApps
     {
-        get => _parakeetModelChoice;
+        get => _settings.ExcludedPrivacyApps;
         set
         {
-            if (_parakeetModelChoice == value && _settings.ParakeetModelChoice == value) return;
-            _parakeetModelChoice = value;
-            _settings.ParakeetModelChoice = value;
+            var v = value ?? string.Empty;
+            if (_settings.ExcludedPrivacyApps == v) return;
+            _settings.ExcludedPrivacyApps = v;
             Persist();
+            SensitiveSiteGuard.Shared.UpdateUserEntries(ExcludedEntries());
             OnPropertyChanged();
         }
     }
-    public int ScreenshotHistoryTurns { get => _settings.ScreenshotHistoryTurns; set { var c = Math.Clamp(value, 1, 10); if (_settings.ScreenshotHistoryTurns != c) { _settings.ScreenshotHistoryTurns = c; Persist(); OnPropertyChanged(); } } }
-    public bool PreferActiveWindowCrop { get => _settings.PreferActiveWindowCrop; set { if (_settings.PreferActiveWindowCrop != value) { _settings.PreferActiveWindowCrop = value; Persist(); OnPropertyChanged(); } } }
-    public bool BackgroundModeEnabled { get => _settings.BackgroundModeEnabled; set { if (_settings.BackgroundModeEnabled != value) { _settings.BackgroundModeEnabled = value; Persist(); OnPropertyChanged(); } } }
-    public bool EnablePrivacyShield { get => _settings.EnablePrivacyShield; set { if (_settings.EnablePrivacyShield != value) { _settings.EnablePrivacyShield = value; Persist(); OnPropertyChanged(); } } }
-    public string ExcludedPrivacyApps { get => _settings.ExcludedPrivacyApps; set { if (_settings.ExcludedPrivacyApps != value) { _settings.ExcludedPrivacyApps = value; Persist(); OnPropertyChanged(); } } }
-    public bool EnableShellAndScripts
+    public bool EnableBrowserCdp { get => _settings.EnableBrowserCdp; set { if (_settings.EnableBrowserCdp != value) { _settings.EnableBrowserCdp = value; Persist(); OnPropertyChanged(); } } }
+    /// <summary>
+    /// The browser's debugging port. Linux reads it from the browser (<see cref="CdpPortProvider"/>); Windows keeps
+    /// the port set under Advanced.
+    /// </summary>
+    public int CdpPort { get => CdpPortProvider?.Invoke() ?? _settings.CdpPort; set { var c = Math.Clamp(value, 1024, 65535); if (_settings.CdpPort != c) { _settings.CdpPort = c; Persist(); OnPropertyChanged(); } } }
+    /// <summary>When set, the debugging port comes from here instead of the saved one.</summary>
+    public Func<int>? CdpPortProvider { get; set; }
+    /// <summary>Confirm before risky actions. Sending a message follows it (see <see cref="ConfirmSends"/>).</summary>
+    public bool RequireVoiceConfirmation
     {
-        get => _settings.EnableShellAndScripts;
+        get => _settings.RequireVoiceConfirmation;
         set
         {
-            if (_settings.EnableShellAndScripts != value || _settings.AllowShellCommands != value)
-            {
-                _settings.EnableShellAndScripts = value;
-                _settings.AllowShellCommands = value;
-                Persist();
-                OnPropertyChanged();
-                OnPropertyChanged(nameof(AllowShellCommands));
-            }
+            if (_settings.RequireVoiceConfirmation == value) return;
+            _settings.RequireVoiceConfirmation = value;
+            Persist();
+            OnPropertyChanged();
+            OnPropertyChanged(nameof(ConfirmSends));
         }
     }
-    public bool EnableBrowserCdp { get => _settings.EnableBrowserCdp; set { if (_settings.EnableBrowserCdp != value) { _settings.EnableBrowserCdp = value; Persist(); OnPropertyChanged(); } } }
-    public int CdpPort { get => _settings.CdpPort; set { var c = Math.Clamp(value, 1024, 65535); if (_settings.CdpPort != c) { _settings.CdpPort = c; Persist(); OnPropertyChanged(); } } }
-    public bool RequireVoiceConfirmation { get => _settings.RequireVoiceConfirmation; set { if (_settings.RequireVoiceConfirmation != value) { _settings.RequireVoiceConfirmation = value; Persist(); OnPropertyChanged(); } } }
-    public bool UseSileroVad { get => _settings.UseSileroVad; set { if (_settings.UseSileroVad != value) { _settings.UseSileroVad = value; Persist(); OnPropertyChanged(); } } }
     public bool HasCompletedOnboarding { get => _settings.HasCompletedOnboarding; set { if (_settings.HasCompletedOnboarding != value) { _settings.HasCompletedOnboarding = value; Persist(); OnPropertyChanged(); } } }
+    public bool VoicePackPendingFromSetup { get => _settings.VoicePackPendingFromSetup; set { if (_settings.VoicePackPendingFromSetup != value) { _settings.VoicePackPendingFromSetup = value; Persist(); OnPropertyChanged(); } } }
     public PushToTalkTrigger PushToTalkTrigger { get => _settings.PushToTalkTrigger; set { if (_settings.PushToTalkTrigger != value) { _settings.PushToTalkTrigger = value; Persist(); OnPropertyChanged(); } } }
     public PushToTalkMode PushToTalkMode { get => _settings.PushToTalkMode; set { if (_settings.PushToTalkMode != value) { _settings.PushToTalkMode = value; Persist(); OnPropertyChanged(); } } }
     public bool EnableSystemAudioEar { get => _settings.EnableSystemAudioEar; set { if (_settings.EnableSystemAudioEar != value) { _settings.EnableSystemAudioEar = value; Persist(); OnPropertyChanged(); } } }
-    public int SystemAudioBufferSeconds { get => _settings.SystemAudioBufferSeconds; set { if (_settings.SystemAudioBufferSeconds != value) { _settings.SystemAudioBufferSeconds = value; Persist(); OnPropertyChanged(); } } }
     public bool StealthOnScreenShare { get => _settings.StealthOnScreenShare; set { if (_settings.StealthOnScreenShare != value) { _settings.StealthOnScreenShare = value; Persist(); OnPropertyChanged(); } } }
     public CommandBarHotkey CommandBarHotkey { get => _settings.CommandBarHotkey; set { if (_settings.CommandBarHotkey != value) { _settings.CommandBarHotkey = value; Persist(); OnPropertyChanged(); } } }
     public AbortHotkey AbortHotkey { get => _settings.AbortHotkey; set { if (_settings.AbortHotkey != value) { _settings.AbortHotkey = value; Persist(); OnPropertyChanged(); } } }
     public bool EnableTtsBargeIn { get => _settings.EnableTtsBargeIn; set { if (_settings.EnableTtsBargeIn != value) { _settings.EnableTtsBargeIn = value; Persist(); OnPropertyChanged(); } } }
-    public bool AutoEffortBump { get => _settings.AutoEffortBump; set { if (_settings.AutoEffortBump != value) { _settings.AutoEffortBump = value; Persist(); OnPropertyChanged(); } } }
-    public bool UseOpenAIFastMode { get => _settings.UseOpenAIFastMode; set { if (_settings.UseOpenAIFastMode != value) { _settings.UseOpenAIFastMode = value; Persist(); OnPropertyChanged(); } } }
     public string OpenAIFastModel { get => _settings.OpenAIFastModel; set { if (_settings.OpenAIFastModel != value) { _settings.OpenAIFastModel = value; Persist(); OnPropertyChanged(); } } }
     public string OpenAIVisionModel { get => _settings.OpenAIVisionModel; set { if (_settings.OpenAIVisionModel != value) { _settings.OpenAIVisionModel = value; Persist(); OnPropertyChanged(); } } }
     public string OpenAIDeepModel { get => _settings.OpenAIDeepModel; set { if (_settings.OpenAIDeepModel != value) { _settings.OpenAIDeepModel = value; Persist(); OnPropertyChanged(); } } }
@@ -669,7 +654,6 @@ public sealed class AppState : INotifyPropertyChanged
             if (_settings.OpenRouterModelId != v) { _settings.OpenRouterModelId = v; Persist(); OnPropertyChanged(); }
         }
     }
-    public bool HighResScreenshots { get => _settings.HighResScreenshots; set { if (_settings.HighResScreenshots != value) { _settings.HighResScreenshots = value; Persist(); OnPropertyChanged(); } } }
     public bool UseOpenAITerraForVision { get => _settings.UseOpenAITerraForVision; set { if (_settings.UseOpenAITerraForVision != value) { _settings.UseOpenAITerraForVision = value; Persist(); OnPropertyChanged(); } } }
     public bool EnableAnthropicWebSearch { get => _settings.EnableAnthropicWebSearch; set { if (_settings.EnableAnthropicWebSearch != value) { _settings.EnableAnthropicWebSearch = value; Persist(); OnPropertyChanged(); } } }
     public string? SelectedAudioInputDeviceId
@@ -681,25 +665,11 @@ public sealed class AppState : INotifyPropertyChanged
             if (_settings.SelectedAudioInputDeviceId != v) { _settings.SelectedAudioInputDeviceId = v; Persist(); OnPropertyChanged(); }
         }
     }
-    public bool PreferBuiltInMicOverBluetooth { get => _settings.PreferBuiltInMicOverBluetooth; set { if (_settings.PreferBuiltInMicOverBluetooth != value) { _settings.PreferBuiltInMicOverBluetooth = value; Persist(); OnPropertyChanged(); } } }
-    public bool ShowDeveloperControls { get => _settings.ShowDeveloperControls; set { if (_settings.ShowDeveloperControls != value) { _settings.ShowDeveloperControls = value; Persist(); OnPropertyChanged(); } } }
-    public bool AllowShellCommands
-    {
-        get => _settings.AllowShellCommands && _settings.EnableShellAndScripts;
-        set
-        {
-            if (_settings.AllowShellCommands != value || _settings.EnableShellAndScripts != value)
-            {
-                _settings.AllowShellCommands = value;
-                _settings.EnableShellAndScripts = value;
-                Persist();
-                OnPropertyChanged();
-                OnPropertyChanged(nameof(EnableShellAndScripts));
-            }
-        }
-    }
-    public bool ConfirmSends { get => _settings.ConfirmSends; set { if (_settings.ConfirmSends != value) { _settings.ConfirmSends = value; Persist(); OnPropertyChanged(); } } }
-    public bool GuardUnrequestedLinks { get => _settings.GuardUnrequestedLinks; set { if (_settings.GuardUnrequestedLinks != value) { _settings.GuardUnrequestedLinks = value; Persist(); OnPropertyChanged(); } } }
+    /// <summary>
+    /// "Terminal and script commands": PowerShell or bash commands and scripts the model runs (risky ones still
+    /// ask). Benson's own instant app and tab shortcuts never depend on it.
+    /// </summary>
+    public bool AllowShellCommands { get => _settings.AllowShellCommands; set { if (_settings.AllowShellCommands != value) { _settings.AllowShellCommands = value; Persist(); OnPropertyChanged(); } } }
     public bool ListeningEnabled
     {
         get => _settings.ListeningEnabled;
@@ -715,15 +685,6 @@ public sealed class AppState : INotifyPropertyChanged
             }
         }
     }
-    public string CompletionCheckMode
-    {
-        get => string.IsNullOrWhiteSpace(_settings.CompletionCheckMode) ? "local" : _settings.CompletionCheckMode;
-        set
-        {
-            var v = string.IsNullOrWhiteSpace(value) ? "local" : value.Trim();
-            if (_settings.CompletionCheckMode != v) { _settings.CompletionCheckMode = v; Persist(); OnPropertyChanged(); }
-        }
-    }
     public string StatusPillPlacement
     {
         get => string.IsNullOrWhiteSpace(_settings.StatusPillPlacement) ? "topCenter" : _settings.StatusPillPlacement;
@@ -734,17 +695,162 @@ public sealed class AppState : INotifyPropertyChanged
         }
     }
     public bool AlwaysShowCommandBar { get => _settings.AlwaysShowCommandBar; set { if (_settings.AlwaysShowCommandBar != value) { _settings.AlwaysShowCommandBar = value; Persist(); OnPropertyChanged(); } } }
-    public bool ScreenshotEveryTurn { get => _settings.ScreenshotEveryTurn; set { if (_settings.ScreenshotEveryTurn != value) { _settings.ScreenshotEveryTurn = value; Persist(); OnPropertyChanged(); } } }
-    public bool SnapNearMissClicks { get => _settings.SnapNearMissClicks; set { if (_settings.SnapNearMissClicks != value) { _settings.SnapNearMissClicks = value; Persist(); OnPropertyChanged(); } } }
-    public bool NumberedMarksForCustomModels { get => _settings.NumberedMarksForCustomModels; set { if (_settings.NumberedMarksForCustomModels != value) { _settings.NumberedMarksForCustomModels = value; Persist(); OnPropertyChanged(); } } }
-    public bool UseDeepEscalation { get => _settings.UseDeepEscalation; set { if (_settings.UseDeepEscalation != value) { _settings.UseDeepEscalation = value; Persist(); OnPropertyChanged(); } } }
-    public bool UseLocalAddresseeFilter { get => _settings.UseLocalAddresseeFilter; set { if (_settings.UseLocalAddresseeFilter != value) { _settings.UseLocalAddresseeFilter = value; Persist(); OnPropertyChanged(); } } }
-    public bool RequireWakeWordDuringMedia { get => _settings.RequireWakeWordDuringMedia; set { if (_settings.RequireWakeWordDuringMedia != value) { _settings.RequireWakeWordDuringMedia = value; Persist(); OnPropertyChanged(); } } }
-    public bool PauseListeningWhenLocked { get => _settings.PauseListeningWhenLocked; set { if (_settings.PauseListeningWhenLocked != value) { _settings.PauseListeningWhenLocked = value; Persist(); OnPropertyChanged(); } } }
 
-    public HashSet<string> ExcludedAppNameSet() => EnablePrivacyShield
-        ? PrivacyAppPolicy.ParseExcludedAppNames(ExcludedPrivacyApps)
-        : new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+    // MARK: - Automatic behaviour
+    // These used to be settings and now just work. Each is fixed or follows another setting; none is saved, so a
+    // value an older version saved can never switch one back.
+
+    /// <summary>Always on. The Hidden apps and sites list is the control people need.</summary>
+    public bool EnablePrivacyShield => true;
+    /// <summary>Always on: Silero speech detection (downloaded with the voice pack; basic detection covers the gap).</summary>
+    public bool UseSileroVad => true;
+    /// <summary>Always on: the built-in mic is used instead of a Bluetooth headset's, which keeps its audio clear.</summary>
+    public bool PreferBuiltInMicOverBluetooth => true;
+    /// <summary>Always on: listening pauses while the computer is locked or asleep.</summary>
+    public bool PauseListeningWhenLocked => true;
+    /// <summary>Always on: while media plays through the speakers, follow-ups need the wake word.</summary>
+    public bool RequireWakeWordDuringMedia => true;
+    /// <summary>Always on: follow-ups that sound like talk with someone else are dropped on this computer.</summary>
+    public bool UseLocalAddresseeFilter => true;
+    /// <summary>The System Audio Ear keeps the last 90 seconds.</summary>
+    public int SystemAudioBufferSeconds => 90;
+    /// <summary>The last 3 screenshots stay in the conversation.</summary>
+    public int ScreenshotHistoryTurns => 3;
+    /// <summary>Sending a message asks first exactly when risky actions do; content from the web or messages always asks.</summary>
+    public bool ConfirmSends => RequireVoiceConfirmation;
+    /// <summary>Always on: links to sites nobody asked for, opened after reading web content, ask first.</summary>
+    public bool GuardUnrequestedLinks => true;
+    /// <summary>Part of Thorough: hard or stuck turns may go to the deep model. Fast and Balanced never do.</summary>
+    public bool UseDeepEscalation => ReasoningEffort.Folded() == ReasoningEffortLevel.High;
+
+    // MARK: - Speech (picks itself)
+
+    private IReadOnlyList<string> _preferredSpeechLanguages;
+    private IReadOnlySet<string> _systemSpeechLanguages = new HashSet<string>(StringComparer.Ordinal);
+
+    /// <summary>The person's preferred languages, most preferred first (read from the system at launch).</summary>
+    public IReadOnlyList<string> PreferredSpeechLanguages
+    {
+        get => _preferredSpeechLanguages;
+        set
+        {
+            IReadOnlyList<string> v = value is { Count: > 0 } ? [.. value] : ["en-US"];
+            if (_preferredSpeechLanguages.SequenceEqual(v)) return;
+            _preferredSpeechLanguages = v;
+            OnSpeechPlanChanged();
+        }
+    }
+
+    /// <summary>Two-letter codes of the languages the system speech engine can transcribe (Windows Speech). Empty on Linux.</summary>
+    public IReadOnlySet<string> SystemSpeechLanguages
+    {
+        get => _systemSpeechLanguages;
+        set
+        {
+            var v = new HashSet<string>(value ?? new HashSet<string>(), StringComparer.Ordinal);
+            if (_systemSpeechLanguages.SetEquals(v)) return;
+            _systemSpeechLanguages = v;
+            OnSpeechPlanChanged();
+        }
+    }
+
+    public SpeechLanguagePlan SpeechPlan => new(_preferredSpeechLanguages, _systemSpeechLanguages);
+
+    /// <summary>
+    /// Earlybird hears the wake phrase and the voice pack transcribes commands; the system speech engine takes over
+    /// only when the Earlybird weights are missing. Not a setting.
+    /// </summary>
+    public STTProviderMode SttMode => _isEarlybirdAvailable ? STTProviderMode.Earlybird : STTProviderMode.WindowsLocal;
+
+    /// <summary>
+    /// Commands in a language the voice pack does not cover go to the system speech engine in that language, while
+    /// Earlybird still hears the wake phrase.
+    /// </summary>
+    public bool UsesSystemSpeechForCommands => SttMode == STTProviderMode.Earlybird && SpeechPlan.UsesSystemEngineForCommands;
+
+    /// <summary>True when the Parakeet voice pack is part of the voice setup.</summary>
+    public bool NeedsParakeet => SttMode.RequiresParakeet() && !UsesSystemSpeechForCommands;
+
+    private ParakeetModelChoice _parakeetModelChoice;
+    /// <summary>The voice pack Benson uses, picked from the preferred languages (see <see cref="SpeechLanguagePlan"/>). Not a setting.</summary>
+    public ParakeetModelChoice ParakeetModelChoice { get => _parakeetModelChoice; private set => SetField(ref _parakeetModelChoice, value); }
+
+    private ParakeetModelChoice ResolveParakeetModelChoice() =>
+        SpeechPlan.ParakeetChoice(
+            BensonPaths.IsParakeetModelInstalled(ParakeetModelChoice.EnglishV2),
+            BensonPaths.IsParakeetModelInstalled(ParakeetModelChoice.MultilingualV3));
+
+    /// <summary>Picks the voice pack again, after the languages changed.</summary>
+    public void RefreshParakeetModelChoice() => ParakeetModelChoice = ResolveParakeetModelChoice();
+
+    private void OnSpeechPlanChanged()
+    {
+        OnPropertyChanged(nameof(PreferredSpeechLanguages));
+        OnPropertyChanged(nameof(SystemSpeechLanguages));
+        OnPropertyChanged(nameof(UsesSystemSpeechForCommands));
+        OnPropertyChanged(nameof(NeedsParakeet));
+        RefreshParakeetModelChoice();
+    }
+
+    // MARK: - Hidden apps and sites
+
+    /// <summary>The Hidden apps and sites list, entry by entry, without repeats.</summary>
+    public IReadOnlyList<string> ExcludedEntries()
+    {
+        var seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        var list = new List<string>();
+        foreach (var entry in SensitiveSites.SplitEntries(ExcludedPrivacyApps))
+        {
+            if (seen.Add(entry)) list.Add(entry);
+        }
+        return list;
+    }
+
+    /// <summary>
+    /// Adds an app or a site to the hidden list. A web address is stored as its host
+    /// ("https://online.mybank.com/x" becomes "online.mybank.com"). Returns the stored entry, or null when the entry
+    /// was empty or already there.
+    /// </summary>
+    public string? AddExcludedEntry(string? raw)
+    {
+        var entry = SensitiveSites.StoredEntry(raw);
+        if (entry.Length == 0) return null;
+        var list = ExcludedEntries().ToList();
+        if (list.Any(x => x.Equals(entry, StringComparison.OrdinalIgnoreCase))) return null;
+        list.Add(entry);
+        ExcludedPrivacyApps = string.Join(", ", list);
+        return entry;
+    }
+
+    /// <summary>Removes an entry from the hidden list.</summary>
+    public void RemoveExcludedEntry(string? entry)
+    {
+        var target = (entry ?? string.Empty).Trim();
+        var list = ExcludedEntries().Where(x => !x.Equals(target, StringComparison.OrdinalIgnoreCase)).ToList();
+        ExcludedPrivacyApps = string.Join(", ", list);
+    }
+
+    public HashSet<string> ExcludedAppNameSet() => PrivacyAppPolicy.ParseExcludedAppNames(ExcludedPrivacyApps);
+
+    public double DailySpendLimitUsd
+    {
+        get => _settings.DailySpendLimitUsd;
+        set
+        {
+            double v = Benson.Core.Brain.SpendingGuard.SanitizedDailyLimit(value);
+            if (_settings.DailySpendLimitUsd != v) { _settings.DailySpendLimitUsd = v; Persist(); OnPropertyChanged(); }
+        }
+    }
+
+    /// <summary>Estimated paid-model spend so far today (local models count as $0).</summary>
+    public double TodaySpendUsd
+    {
+        get
+        {
+            lock (_usageLock)
+                return RollingUsageLedger.SpendOnDay(RollingUsageLedger.DayKey(DateTimeOffset.Now), _settings.MonthlyUsageBuckets);
+        }
+    }
 
     public void RecordUsage(int inputTokens, int cachedReadTokens, int outputTokens, double estimatedUsd)
     {
@@ -761,17 +867,6 @@ public sealed class AppState : INotifyPropertyChanged
             Persist();
         }
         OnPropertyChanged(nameof(UsageStats));
-        OnPropertyChanged(nameof(MonthlyUsageStats));
-    }
-
-    public void ResetMonthlyUsage()
-    {
-        lock (_usageLock)
-        {
-            _settings.MonthlyUsageBuckets = [];
-            _monthlyUsageStats = new TokenUsageStats();
-            Persist();
-        }
         OnPropertyChanged(nameof(MonthlyUsageStats));
     }
 
@@ -1094,78 +1189,6 @@ public sealed class AppState : INotifyPropertyChanged
         {
             ClearDrawings();
         }
-    }
-
-    public bool IsDemoRunning { get; private set; }
-
-    public void StartOfflineDemo(RectD screenBounds)
-    {
-        StopOfflineDemo();
-        IsDemoRunning = true;
-        var cts = new CancellationTokenSource();
-        _demoCts = cts;
-
-        double w = Math.Max(640, screenBounds.Width);
-        double h = Math.Max(400, screenBounds.Height);
-        double boxW = Math.Clamp(w * 0.24, 240, 380);
-        double boxH = Math.Clamp(h * 0.16, 110, 170);
-        double boxX = screenBounds.Left + w * 0.5 - boxW * 0.5;
-        double boxY = screenBounds.Top + h * 0.44 - boxH * 0.5;
-
-        LiveStatusText = "Demo preview";
-        Phase = JarvisPhase.Acting;
-        SetDrawings(
-            [
-                new HUDDrawing(
-                    Guid.NewGuid(),
-                    HUDDrawingKind.Box,
-                    boxX,
-                    boxY,
-                    boxX + boxW,
-                    boxY + boxH,
-                    boxW,
-                    boxH,
-                    "Sample highlight",
-                    "#63B3FF",
-                    Persist: false)
-            ],
-            ephemeralFadeSeconds: 7.5,
-            trackOwner: false);
-        ShowReply(
-            "Offline Demo\nThis is how Benson highlights regions on screen and displays live answers. Add an API key in Settings whenever you are ready.",
-            autoHideAfter: 6.5,
-            speak: false,
-            anchor: new PointD(boxX, boxY));
-
-        _ = Task.Run(async () =>
-        {
-            try
-            {
-                await Task.Delay(TimeSpan.FromSeconds(6.8), cts.Token).ConfigureAwait(false);
-                if (!cts.IsCancellationRequested)
-                    StopOfflineDemo();
-            }
-            catch (OperationCanceledException) { }
-        });
-    }
-
-    public void StopOfflineDemo()
-    {
-        var cts = Interlocked.Exchange(ref _demoCts, null);
-        if (cts is not null)
-        {
-            try { cts.Cancel(); } catch { }
-            cts.Dispose();
-        }
-        if (!IsDemoRunning) return;
-        IsDemoRunning = false;
-        if (Phase == JarvisPhase.Acting && LiveStatusText == "Demo preview")
-        {
-            LiveStatusText = string.Empty;
-            Phase = JarvisPhase.Sleeping;
-        }
-        ClearEphemeralDrawings();
-        HideReply();
     }
 
     public void ShowAgentCursor(PointD pt, double autoHideAfter = 0.75)

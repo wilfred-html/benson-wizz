@@ -134,7 +134,6 @@ public final class DarianTTSPlayer {
     private var player: AVAudioPlayer?
     private var finishBridge: AudioFinishBridge?
     private var generation: Int = 0
-    private var usingBargeInAEC: Bool = false
 
     // Sentence queue: a reply is spoken sentence by sentence, so speech can start while the rest
     // of the reply is still streaming in.
@@ -294,7 +293,7 @@ public final class DarianTTSPlayer {
         case .systemVoice:
             // The system synthesizer plays outside Benson's audio graph, so echo cancellation has
             // no reference signal for it: the mic is always gated while it speaks.
-            beginSpeechSession(allowBargeIn: false)
+            beginSpeechSession()
             isSentenceActive = true
             let gen = generation
             systemVoice.speak(sentence) { [weak self] in
@@ -306,7 +305,7 @@ public final class DarianTTSPlayer {
                 pendingSentences.removeAll()
                 return
             }
-            beginSpeechSession(allowBargeIn: true)
+            beginSpeechSession()
             isSentenceActive = true
             activeDarianSentence = sentence
             startDarianSentence(sentence, binaryURL: binaryURL)
@@ -314,20 +313,33 @@ public final class DarianTTSPlayer {
     }
 
     /// Gates the microphone once per reply (not once per sentence, which would reset the
-    /// recognizer between sentences).
-    private func beginSpeechSession(allowBargeIn: Bool) {
+    /// recognizer between sentences), so Benson never hears its own voice. Stop, Esc twice or the Stop
+    /// button cut a reply off.
+    private func beginSpeechSession() {
         unmuteTask?.cancel()
         unmuteTask = nil
-        guard !speechSessionActive else { return }
-        speechSessionActive = true
-        // C17d: Optional VoiceProcessingIO AEC barge-in (lets the user say "stop" over Benson),
-        // otherwise hard-mute mic capture so Benson never hears its own voice.
-        if allowBargeIn, AppState.shared.enableTTSBargeIn, WakeAndSTTManager.shared.setTTSBargeInActive(true) {
-            usingBargeInAEC = true
-        } else {
-            usingBargeInAEC = false
+        guard !speechSessionActive else {
+            // A new sentence during the previous one's echo tail: stop recording the tail, Benson speaks again.
             WakeAndSTTManager.shared.setOutputSpeechMuted(true)
+            return
         }
+        speechSessionActive = true
+        WakeAndSTTManager.shared.setOutputSpeechMuted(true)
+    }
+
+    /// Post-playback mic mute tail in ms: drops the 360 ms reverb wait completely when hardware/VQE
+    /// echo cancellation (`usingBargeInAEC` or `LocalVQE`) is already suppressing speaker feedback, and on
+    /// headphones, where the microphone cannot hear the reply. During the tail the microphone is still recorded
+    /// (nothing reacts to it), so a command started right after the reply keeps its first word.
+    public nonisolated static func postPlaybackMuteTailMs(
+        didPlayAudio: Bool,
+        usingBargeInAEC: Bool,
+        vqeActive: Bool,
+        headphones: Bool = false
+    ) -> UInt64 {
+        guard didPlayAudio else { return 0 }
+        if usingBargeInAEC || vqeActive || headphones { return 0 }
+        return 360
     }
 
     /// A sentence finished playing naturally: continue with the next one, or release the mic.
@@ -338,8 +350,15 @@ public final class DarianTTSPlayer {
             startNextSentenceIfIdle()
             return
         }
-        // Keep the mic gated 360 ms after audio finishes so speaker reverb dissipates without self-echo.
-        scheduleUnmute(expectedGen: expectedGen, delayMs: didPlayAudio ? 360 : 0)
+        // Drop the 360 ms dead mic tail while LocalVQE cancels the speaker's echo, so follow-ups feel instant
+        // (the microphone is always muted while Benson speaks: there is no barge-in any more).
+        let delayMs = Self.postPlaybackMuteTailMs(
+            didPlayAudio: didPlayAudio,
+            usingBargeInAEC: false,
+            vqeActive: SpeechEnhancerController.shared.isActiveForAudioPath,
+            headphones: WakeAndSTTManager.isOutputHeadphonesOrBluetooth()
+        )
+        scheduleUnmute(expectedGen: expectedGen, delayMs: delayMs)
     }
 
     private func startDarianSentence(_ cleaned: String, binaryURL: URL) {
@@ -428,9 +447,9 @@ public final class DarianTTSPlayer {
             scheduleStandaloneEngineIdleStop()
         }
         if unmuteImmediately {
-            // If we cut off active speaker audio without AEC barge-in, keep a tiny 140 ms tail gate so room echo doesn't trigger open-session STT.
+            // If we cut off active speaker audio, keep a tiny 140 ms tail gate so room echo doesn't trigger open-session STT.
             // Push-to-Talk skips this tail gate so the user's very first syllable is never clipped.
-            let tailDelay: UInt64 = (wasAudiblyPlaying && !usingBargeInAEC && !skipEchoTail) ? 140 : 0
+            let tailDelay: UInt64 = (wasAudiblyPlaying && !skipEchoTail) ? 140 : 0
             scheduleUnmute(expectedGen: gen, delayMs: tailDelay)
         }
     }
@@ -618,24 +637,16 @@ public final class DarianTTSPlayer {
         unmuteTask?.cancel()
         if delayMs == 0 {
             speechSessionActive = false
-            if usingBargeInAEC {
-                usingBargeInAEC = false
-                _ = WakeAndSTTManager.shared.setTTSBargeInActive(false)
-            } else {
-                WakeAndSTTManager.shared.setOutputSpeechMuted(false)
-            }
+            WakeAndSTTManager.shared.setOutputSpeechMuted(false)
             return
         }
+        // The reply's audio has ended: record the echo tail so speech that starts in it is kept.
+        WakeAndSTTManager.shared.beginOutputSpeechEchoTail()
         unmuteTask = Task { @MainActor [weak self] in
             try? await Task.sleep(nanoseconds: delayMs * 1_000_000)
             guard !Task.isCancelled, let self, self.generation == expectedGen else { return }
             self.speechSessionActive = false
-            if self.usingBargeInAEC {
-                self.usingBargeInAEC = false
-                _ = WakeAndSTTManager.shared.setTTSBargeInActive(false)
-            } else {
-                WakeAndSTTManager.shared.setOutputSpeechMuted(false)
-            }
+            WakeAndSTTManager.shared.setOutputSpeechMuted(false)
         }
     }
 

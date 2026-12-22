@@ -189,20 +189,20 @@ public struct PendingConfirmation: Sendable, Equatable {
     public let commandPreview: String
     /// Optional global macOS top-left rect highlighted by the pulsing amber Pre-Flight Spotlight (C11a).
     public let targetRect: CGRect?
-    public let allowSessionRemember: Bool
+    public let canAlwaysAllow: Bool
 
     public init(
         summary: String,
         reason: String,
         commandPreview: String,
         targetRect: CGRect? = nil,
-        allowSessionRemember: Bool = true
+        canAlwaysAllow: Bool = false
     ) {
         self.summary = summary
         self.reason = reason
         self.commandPreview = commandPreview
         self.targetRect = targetRect
-        self.allowSessionRemember = allowSessionRemember
+        self.canAlwaysAllow = canAlwaysAllow
     }
 }
 
@@ -309,6 +309,11 @@ public enum RollingUsageLedger {
             ))
         }
         return next
+    }
+
+    /// Estimated spend recorded for one day (`dayKey`), or 0.
+    public static func spend(onDay dayKey: String, in buckets: [DailyUsageBucket]) -> Double {
+        buckets.first(where: { $0.dayKey == dayKey })?.stats.totalEstimatedUSD ?? 0
     }
 
     public static func aggregate(_ buckets: [DailyUsageBucket], now: Date = Date(), maxDays: Int = 30) -> TokenUsageStats {
@@ -439,7 +444,7 @@ public final class CursorOverlayState: ObservableObject {
     private init() {}
 }
 
-/// Isolated ~20 Hz listening voice-level state so orb audio reactivity redraws ONLY the tiny orb subview
+/// Isolated ~20 Hz listening voice-level state so following the voice moves ONLY the rings of Benson's mark
 /// while `phase == .listening` (0% idle cost when sleeping, thinking, or acting).
 @MainActor
 public final class VoiceMeterState: ObservableObject {
@@ -566,6 +571,8 @@ public final class AppState: ObservableObject {
     @Published public var liveStatusTarget: String = ""
     /// Brief (~1 s) emerald stroke flash on the status pill acknowledging a live steering note.
     @Published public var steeringNotedFlash: Bool = false
+    /// Benson stopped starting new actions because the user is speaking (see `VoiceHoldPolicy`).
+    @Published public var isHoldingForVoice: Bool = false
     /// True while a task is paused because the user took the mouse (the status pill shows a Resume button).
     @Published public var pausedByUserTakeover: Bool = false
     /// C13: Compact clickable Mini-PiP preview of background CDP browser actions.
@@ -600,6 +607,10 @@ public final class AppState: ObservableObject {
     @Published public var sessionTurnCount: Int = 0
     @Published public var usageStats = TokenUsageStats()
     @Published public var monthlyUsageStats = TokenUsageStats()
+    /// Benson stops before the next paid model call once today's spend reaches this (see `SpendingGuard`).
+    @Published public var dailySpendLimitUSD: Double = SpendingGuard.defaultDailyLimitUSD {
+        didSet { UserDefaults.standard.set(dailySpendLimitUSD, forKey: "jarvis.dailySpendLimitUSD") }
+    }
     @Published public var lastRedactionCount: Int = 0
     @Published public var jevCallsCount: Int = 0
     @Published public var geminiDecisionCallsCount: Int = 0
@@ -612,10 +623,8 @@ public final class AppState: ObservableObject {
     @Published public var isSileroVADInstalled: Bool = false
     @Published public var isSileroVADLoaded: Bool = false
     @Published public var isSileroVADDownloading: Bool = false
-    @Published public var isSmartTurnInstalled: Bool = false
+    /// Smart Turn ships with the app and is always on; this says whether it is loaded right now.
     @Published public var isSmartTurnLoaded: Bool = false
-    @Published public var isSmartTurnDownloading: Bool = false
-    @Published public var smartTurnStatusNote: String = ""
     @Published public var isSpeakerModelInstalled: Bool = false
     @Published public var isSpeakerEnrolled: Bool = false
     @Published public var isSpeakerDownloading: Bool = false
@@ -639,11 +648,30 @@ public final class AppState: ObservableObject {
     @Published public var providerChoice: LLMProviderChoice {
         didSet { UserDefaults.standard.set(providerChoice.rawValue, forKey: "jarvis.providerChoice") }
     }
+    /// Fast, Balanced or Thorough (stored as Lowest, Medium or High). Any other level is folded into the nearest
+    /// of the three, so an old saved value or a spoken "max effort" can never select a level with no setting.
     @Published public var reasoningEffort: ReasoningEffortLevel {
-        didSet { UserDefaults.standard.set(reasoningEffort.rawValue, forKey: "jarvis.reasoningEffort") }
+        didSet {
+            // Assigning here does not run this observer again.
+            let folded = SimpleEffortLevel(effort: reasoningEffort).effort
+            if folded != reasoningEffort {
+                reasoningEffort = folded
+            }
+            UserDefaults.standard.set(reasoningEffort.rawValue, forKey: "jarvis.reasoningEffort")
+        }
     }
     @Published public var wakeWord: String {
         didSet { UserDefaults.standard.set(wakeWord, forKey: "jarvis.wakeWord") }
+    }
+    /// "Personal memory" and "Skills" in Settings. Off means nothing new is saved and nothing saved is used or sent.
+    @Published public var usesMemory: Bool {
+        didSet { UserDefaults.standard.set(usesMemory, forKey: JarvisMemoryStore.isOnKey) }
+    }
+    @Published public var usesSkills: Bool {
+        didSet {
+            UserDefaults.standard.set(usesSkills, forKey: SkillStore.isOnKey)
+            if !usesSkills { SkillRecorder.shared.clear() }
+        }
     }
     @Published public var enableChimes: Bool {
         didSet { UserDefaults.standard.set(enableChimes, forKey: "jarvis.enableChimes") }
@@ -657,70 +685,33 @@ public final class AppState: ObservableObject {
             }
         }
     }
-    /// Speech-to-text mode: Apple on-device (default), optional CoreML ANE Parakeet Ultra, or OpenAI gpt-4o-mini-transcribe.
-    @Published public var sttMode: STTProviderMode {
-        didSet { UserDefaults.standard.set(sttMode.rawValue, forKey: "jarvis.sttMode") }
-    }
-    @Published public var parakeetModelChoice: ParakeetModelChoice {
-        didSet { UserDefaults.standard.set(parakeetModelChoice.rawValue, forKey: "jarvis.parakeetModelChoice") }
-    }
-    @Published public var screenshotHistoryTurns: Int {
-        didSet { UserDefaults.standard.set(screenshotHistoryTurns, forKey: "jarvis.screenshotHistoryTurns") }
-    }
-    /// Optional active-window capture mode (faster + ~40% cheaper vision tokens; off = full screen for max context).
-    @Published public var preferActiveWindowCrop: Bool {
-        didSet { UserDefaults.standard.set(preferActiveWindowCrop, forKey: "jarvis.preferActiveWindowCrop") }
-    }
+    /// The voice pack Benson uses, picked from the speech language (see `SpeechLanguagePlan`). Not a setting.
+    @Published public var parakeetModelChoice: ParakeetModelChoice
     /// Background Mode: prefer non-hijacking Accessibility / AppleScript / CDP actions and snap cursor back if a raw click is unavoidable.
     @Published public var backgroundModeEnabled: Bool {
         didSet { UserDefaults.standard.set(backgroundModeEnabled, forKey: "jarvis.backgroundMode") }
     }
-    /// Local Privacy Shield: excludes blocked apps at compositor level + locally redacts keys, cards & password boxes before upload.
-    @Published public var enablePrivacyShield: Bool {
-        didSet { UserDefaults.standard.set(enablePrivacyShield, forKey: "jarvis.enablePrivacyShield") }
-    }
+    /// The Hidden apps and sites list: app names and site hosts, comma separated. Privacy Shield is always on, so
+    /// the list always applies; its sites are also hidden in the browser (see `SensitiveSiteGuard`).
     @Published public var excludedPrivacyApps: String {
-        didSet { UserDefaults.standard.set(excludedPrivacyApps, forKey: "jarvis.excludedPrivacyApps") }
-    }
-    @Published public var enableShellAndAppleScript: Bool {
-        didSet { UserDefaults.standard.set(enableShellAndAppleScript, forKey: "jarvis.enableShell") }
+        didSet {
+            guard excludedPrivacyApps != oldValue else { return }
+            UserDefaults.standard.set(excludedPrivacyApps, forKey: "jarvis.excludedPrivacyApps")
+            if SensitiveSiteGuard.shared.updateUserEntries(excludedAppNamesList()) {
+                BrowserBridge.shared.resendSensitiveHosts()
+                Task { @MainActor in await SensitiveSiteGuard.shared.refresh() }
+            }
+        }
     }
     @Published public var enableBrowserCDP: Bool {
         didSet { UserDefaults.standard.set(enableBrowserCDP, forKey: "jarvis.enableCDP") }
     }
-    @Published public var cdpPort: Int {
-        didSet { UserDefaults.standard.set(cdpPort, forKey: "jarvis.cdpPort") }
-    }
     @Published public var requireVoiceConfirmation: Bool {
         didSet { UserDefaults.standard.set(requireVoiceConfirmation, forKey: "jarvis.confirmDestructive") }
-    }
-    /// C1: CoreML neural Silero VAD (default ON with automatic silent fallback to local RMS VAD if weights not cached).
-    @Published public var useSileroVAD: Bool {
-        didSet { UserDefaults.standard.set(useSileroVAD, forKey: "jarvis.useSileroVAD") }
-    }
-    /// Optional CoreML Smart Turn v3.2 prosodic end-of-turn detector (strictly OFF by default, ~16 MB opt-in download).
-    @Published public var useSmartTurn: Bool {
-        didSet { UserDefaults.standard.set(useSmartTurn, forKey: "jarvis.useSmartTurn") }
-    }
-    /// Opt-in escalation to deep models (Sonnet 5.5 / Sol) on hard or stuck turns (default OFF: fast-only).
-    @Published public var useDeepEscalation: Bool {
-        didSet { UserDefaults.standard.set(useDeepEscalation, forKey: "jarvis.useDeepEscalation") }
     }
     /// Tracks whether the user has finished the first-run setup / voice-pack window.
     @Published public var hasCompletedOnboarding: Bool {
         didSet { UserDefaults.standard.set(hasCompletedOnboarding, forKey: "jarvis.hasCompletedOnboarding") }
-    }
-    /// Opt-in speculative buffered LLM stream overlapped with open-mic triage (default OFF).
-    @Published public var useSpeculativeTriageOverlap: Bool {
-        didSet { UserDefaults.standard.set(useSpeculativeTriageOverlap, forKey: "jarvis.useSpeculativeTriageOverlap") }
-    }
-    /// Opt-in OpenAI Responses API Fast Mode (`service_tier: "fast"`, ~2x token cost; default OFF).
-    @Published public var useOpenAIFastMode: Bool {
-        didSet { UserDefaults.standard.set(useOpenAIFastMode, forKey: "jarvis.useOpenAIFastMode") }
-    }
-    /// Opt-in OpenAI Responses API persistent WebSocket mode with `store: false` (default OFF; auto-falls back to REST).
-    @Published public var useOpenAIWebSocket: Bool {
-        didSet { UserDefaults.standard.set(useOpenAIWebSocket, forKey: "jarvis.useOpenAIWebSocket") }
     }
     /// Opt-in on-device CoreML `wespeaker_v2` speaker verification (macOS 15+, default OFF).
     @Published public var useSpeakerVerification: Bool {
@@ -729,6 +720,11 @@ public final class AppState: ObservableObject {
     /// Opt-in on-device CoreML `LocalVQE` acoustic echo cancellation via Core Audio Process Tap (macOS 14.2+, default OFF).
     @Published public var useSpeechEnhancement: Bool {
         didSet { UserDefaults.standard.set(useSpeechEnhancement, forKey: "jarvis.useSpeechEnhancement") }
+    }
+    /// Voice > Transcription: where commands are turned into text (default on this Mac). The wake word and the
+    /// live preview are always heard on this Mac.
+    @Published public var transcriptionMode: TranscriptionMode {
+        didSet { UserDefaults.standard.set(transcriptionMode.rawValue, forKey: TranscriptionMode.defaultsKey) }
     }
     /// C8: Hold-to-Talk push-to-talk trigger (strictly OFF by default so existing Right Option scripts are untouched).
     @Published public var pushToTalkTrigger: PushToTalkTrigger {
@@ -740,9 +736,6 @@ public final class AppState: ObservableObject {
     /// C9: Opt-in on-device RAM-only system audio ear (default OFF; never written to disk, never auto-sent).
     @Published public var enableSystemAudioEar: Bool {
         didSet { UserDefaults.standard.set(enableSystemAudioEar, forKey: "jarvis.enableSystemAudioEar") }
-    }
-    @Published public var systemAudioBufferSeconds: Int {
-        didSet { UserDefaults.standard.set(systemAudioBufferSeconds, forKey: "jarvis.systemAudioBufferSeconds") }
     }
     /// C17a: Hide Jarvis status pill & HUD overlay from Zoom/Meet/Discord screen shares (`sharingType = .none`).
     @Published public var stealthOnScreenShare: Bool {
@@ -759,34 +752,9 @@ public final class AppState: ObservableObject {
     @Published public var abortHotkey: AbortHotkey {
         didSet { UserDefaults.standard.set(abortHotkey.rawValue, forKey: "jarvis.abortHotkey") }
     }
-    /// C17d: Optional hardware VoiceProcessingIO AEC barge-in during Darian TTS playback (default OFF).
-    @Published public var enableTTSBargeIn: Bool {
-        didSet { UserDefaults.standard.set(enableTTSBargeIn, forKey: "jarvis.enableTTSBargeIn") }
-    }
-    /// Allow safe 1-turn reasoning effort bump (.lowest/.low -> .medium) when repetition breaker fires (default ON).
-    @Published public var autoEffortBump: Bool {
-        didSet { UserDefaults.standard.set(autoEffortBump, forKey: "jarvis.autoEffortBump") }
-    }
-    /// Local "was that meant for me" check on open-mic speech (default ON; needs no cloud key).
-    @Published public var useLocalAddresseeFilter: Bool {
-        didSet { UserDefaults.standard.set(useLocalAddresseeFilter, forKey: "jarvis.useLocalAddresseeFilter") }
-    }
-    /// Require the wake word while another app is playing audio through the speakers (default OFF).
-    @Published public var requireWakeWordDuringMedia: Bool {
-        didSet { UserDefaults.standard.set(requireWakeWordDuringMedia, forKey: "jarvis.requireWakeWordDuringMedia") }
-    }
     /// Core Audio UID of the microphone to listen on; empty follows the macOS default input.
     @Published public var preferredInputDeviceUID: String {
         didSet { UserDefaults.standard.set(preferredInputDeviceUID, forKey: "jarvis.preferredInputDeviceUID") }
-    }
-    /// Listen on the built-in mic while Bluetooth headphones are connected, so they stay in
-    /// high-quality playback mode (default OFF).
-    @Published public var preferBuiltInMicWithBluetooth: Bool {
-        didSet { UserDefaults.standard.set(preferBuiltInMicWithBluetooth, forKey: "jarvis.preferBuiltInMicWithBluetooth") }
-    }
-    /// Pause wake listening while the Mac is locked or the display sleeps (default ON).
-    @Published public var pauseListeningWhenLocked: Bool {
-        didSet { UserDefaults.standard.set(pauseListeningWhenLocked, forKey: "jarvis.pauseListeningWhenLocked") }
     }
     /// Where the top bar sits on each display (default top center). Dragging the bar sets it;
     /// the old left, center or right setting is migrated on first read.
@@ -821,6 +789,11 @@ public final class AppState: ObservableObject {
     @Published public var openRouterModelID: String {
         didSet { UserDefaults.standard.set(openRouterModelID, forKey: "jarvis.openRouter.modelID") }
     }
+    /// OpenRouter routing Benson picks for the selected model (no setting: see `OpenRouterRouting`). Off when
+    /// another provider is in use.
+    public var activeOpenRouterRouting: OpenRouterRouting {
+        providerChoice == .openRouter ? OpenRouterPrivacyStore.shared.routing(forModel: openRouterModelID) : .off
+    }
     @Published public var customBaseURL: String {
         didSet { UserDefaults.standard.set(customBaseURL, forKey: "jarvis.custom.baseURL") }
     }
@@ -843,7 +816,18 @@ public final class AppState: ObservableObject {
     @Published public var hasHermesKey: Bool = false
     @Published public var hasJevKey: Bool = false
     @Published public var hasGeminiDecisionKey: Bool = false
+    /// A Groq key saved by an earlier version (it has no field in Settings any more).
     @Published public var hasGroqKey: Bool = false
+
+    /// The cloud speech-to-text service the saved keys unlock (OpenRouter first, then OpenAI, then Groq), or nil.
+    public var cloudTranscriptionProvider: CloudTranscriptionProvider? {
+        CloudTranscriptionPolicy.provider(hasOpenRouterKey: hasOpenRouterKey, hasOpenAIKey: hasOpenAIKey, hasGroqKey: hasGroqKey)
+    }
+
+    /// The mode actually in effect: a cloud mode without any cloud key stays on this Mac.
+    public var effectiveTranscriptionMode: TranscriptionMode {
+        cloudTranscriptionProvider == nil ? .local : transcriptionMode
+    }
 
     private var replyHideTask: Task<Void, Never>?
     private var drawingFadeTask: Task<Void, Never>?
@@ -858,81 +842,63 @@ public final class AppState: ObservableObject {
 
     private init() {
         let defaults = UserDefaults.standard
+        // Settings that became automatic or were removed: their saved values go, so none can come back.
+        SettingsMigration.run(defaults)
         self.isWakeListeningEnabled = defaults.object(forKey: "jarvis.wakeListeningEnabled") as? Bool ?? true
         let savedProvider = LLMProviderChoice(rawValue: defaults.string(forKey: "jarvis.providerChoice") ?? "")
         self.providerChoice = (savedProvider == nil || savedProvider == .auto) ? .anthropic : savedProvider!
-        self.reasoningEffort = ReasoningEffortLevel(rawValue: defaults.string(forKey: "jarvis.reasoningEffort") ?? "") ?? .lowest
+        self.reasoningEffort = SimpleEffortLevel(
+            effort: ReasoningEffortLevel(rawValue: defaults.string(forKey: "jarvis.reasoningEffort") ?? "") ?? .lowest
+        ).effort
         self.wakeWord = defaults.string(forKey: "jarvis.wakeWord") ?? "benson"
         self.enableChimes = defaults.object(forKey: "jarvis.enableChimes") as? Bool ?? true
         self.updatesAutomatically = defaults.bool(forKey: "jarvis.updatesAutomatically")
+        self.usesMemory = defaults.object(forKey: JarvisMemoryStore.isOnKey) as? Bool ?? true
+        self.usesSkills = defaults.object(forKey: SkillStore.isOnKey) as? Bool ?? true
         self.voiceReplyChoice = DarianVoiceChoice(rawValue: defaults.string(forKey: "jarvis.voiceReplyChoice") ?? "") ?? .off
-        let earlybirdAvail = EarlybirdLocalSTT.isAvailableOnDisk()
-        self.isEarlybirdAvailable = earlybirdAvail
-        let savedSTT = STTProviderMode(rawValue: defaults.string(forKey: "jarvis.sttMode") ?? "")
-        self.sttMode = savedSTT ?? (earlybirdAvail ? .earlybird : .appleLocal)
-        let savedShots = defaults.integer(forKey: "jarvis.screenshotHistoryTurns")
-        self.screenshotHistoryTurns = savedShots >= 1 ? min(savedShots, 10) : 3
-        self.preferActiveWindowCrop = defaults.object(forKey: "jarvis.preferActiveWindowCrop") as? Bool ?? false
+        self.isEarlybirdAvailable = EarlybirdLocalSTT.isAvailableOnDisk()
         self.backgroundModeEnabled = defaults.object(forKey: "jarvis.backgroundMode") as? Bool ?? false
-        self.enablePrivacyShield = defaults.object(forKey: "jarvis.enablePrivacyShield") as? Bool ?? true
-        self.excludedPrivacyApps = defaults.string(forKey: "jarvis.excludedPrivacyApps") ?? "1Password, Passwords, Keychain Access, Bitwarden, Signal"
-        self.enableShellAndAppleScript = defaults.object(forKey: "jarvis.enableShell") as? Bool ?? true
+        self.excludedPrivacyApps = defaults.string(forKey: "jarvis.excludedPrivacyApps") ?? AppState.defaultHiddenApps
         // Default CDP off (opt-in) so open browser tab titles/URLs aren't polled automatically unless requested.
         self.enableBrowserCDP = defaults.object(forKey: "jarvis.enableCDP") as? Bool ?? false
-        let savedPort = defaults.integer(forKey: "jarvis.cdpPort")
-        self.cdpPort = savedPort > 0 ? savedPort : 9222
         self.requireVoiceConfirmation = defaults.object(forKey: "jarvis.confirmDestructive") as? Bool ?? true
-        self.useSileroVAD = defaults.object(forKey: "jarvis.useSileroVAD") as? Bool ?? true
-        self.useSmartTurn = defaults.object(forKey: "jarvis.useSmartTurn") as? Bool ?? false
         self.hasCompletedOnboarding = defaults.object(forKey: "jarvis.hasCompletedOnboarding") as? Bool ?? false
-        self.useDeepEscalation = defaults.object(forKey: "jarvis.useDeepEscalation") as? Bool ?? false
-        self.useSpeculativeTriageOverlap = defaults.object(forKey: "jarvis.useSpeculativeTriageOverlap") as? Bool ?? false
-        self.useOpenAIFastMode = defaults.object(forKey: "jarvis.useOpenAIFastMode") as? Bool ?? false
-        self.useOpenAIWebSocket = defaults.object(forKey: "jarvis.useOpenAIWebSocket") as? Bool ?? false
         self.useSpeakerVerification = defaults.object(forKey: "jarvis.useSpeakerVerification") as? Bool ?? false
         self.useSpeechEnhancement = defaults.object(forKey: "jarvis.useSpeechEnhancement") as? Bool ?? false
+        self.transcriptionMode = TranscriptionMode(rawValue: defaults.string(forKey: TranscriptionMode.defaultsKey) ?? "") ?? .local
         self.pushToTalkTrigger = PushToTalkTrigger(rawValue: defaults.string(forKey: "jarvis.pushToTalkTrigger") ?? "") ?? .off
         self.pushToTalkMode = PushToTalkMode(rawValue: defaults.string(forKey: "jarvis.pushToTalkMode") ?? "") ?? .command
         self.enableSystemAudioEar = defaults.object(forKey: "jarvis.enableSystemAudioEar") as? Bool ?? false
-        let savedAudioBuf = defaults.integer(forKey: "jarvis.systemAudioBufferSeconds")
-        self.systemAudioBufferSeconds = [30, 60, 90, 120, 180].contains(savedAudioBuf) ? savedAudioBuf : 90
         self.stealthOnScreenShare = defaults.object(forKey: "jarvis.stealthOnScreenShare") as? Bool ?? false
         self.notchBarHotkey = NotchBarHotkey(rawValue: defaults.string(forKey: "jarvis.notchBarHotkey") ?? "") ?? .optionSpace
         self.abortHotkey = AbortHotkey(rawValue: defaults.string(forKey: "jarvis.abortHotkey") ?? "") ?? .optionEsc
-        self.enableTTSBargeIn = defaults.object(forKey: "jarvis.enableTTSBargeIn") as? Bool ?? false
-        self.autoEffortBump = defaults.object(forKey: "jarvis.autoEffortBump") as? Bool ?? true
-        self.useLocalAddresseeFilter = defaults.object(forKey: "jarvis.useLocalAddresseeFilter") as? Bool ?? true
-        self.requireWakeWordDuringMedia = defaults.object(forKey: "jarvis.requireWakeWordDuringMedia") as? Bool ?? false
         self.preferredInputDeviceUID = defaults.string(forKey: "jarvis.preferredInputDeviceUID") ?? ""
-        self.preferBuiltInMicWithBluetooth = defaults.object(forKey: "jarvis.preferBuiltInMicWithBluetooth") as? Bool ?? false
-        self.pauseListeningWhenLocked = defaults.object(forKey: "jarvis.pauseListeningWhenLocked") as? Bool ?? true
         self.topBarPositions = TopBarPositions.load(from: defaults)
 
         self.openAIFastModel = "gpt-6-luna"
         self.openAIVisionModel = "gpt-6-luna"
-        self.openAIDeepModel = "gpt-6-luna"
+        self.openAIDeepModel = "gpt-6.1-sol"
         self.anthropicFastModel = "claude-haiku-5-5"
-        self.anthropicDeepModel = "claude-haiku-5-5"
+        self.anthropicDeepModel = "claude-sonnet-5-5"
         self.openRouterModelID = defaults.string(forKey: "jarvis.openRouter.modelID") ?? OpenRouterCatalog.defaultModel
         self.customBaseURL = defaults.string(forKey: "jarvis.custom.baseURL") ?? "https://openrouter.ai/api/v1"
         self.customModelID = defaults.string(forKey: "jarvis.custom.modelID") ?? "anthropic/claude-haiku-5-5"
         self.customCoordinateSpace = ModelCoordinateSpace(rawValue: defaults.string(forKey: "jarvis.custom.coordinateSpace") ?? "") ?? .auto
 
+        // The voice pack follows the first preferred language: English (v2) for English, whatever else is listed,
+        // Multilingual (Ultra) for the other languages it covers. An English speaker who only has Ultra keeps it
+        // until v2 has downloaded in the background (`ParakeetLocalSTT.upgradeToPlannedModelIfNeeded`).
         let hasV2 = ParakeetLocalSTT.isModelDownloaded(.englishV2)
         let hasUltra = ParakeetLocalSTT.isModelDownloaded(.multilingualUltra)
-        let resolvedParakeet = ParakeetLocalSTT.resolveDefaultChoice(
-            savedRaw: defaults.string(forKey: "jarvis.parakeetModelChoice"),
-            hasV2Cached: hasV2,
-            hasUltraCached: hasUltra,
-            preferredLanguage: Locale.preferredLanguages.first
-        )
+        let plannedParakeet = SpeechLanguagePlan.current.parakeetChoice(hasV2Cached: hasV2, hasUltraCached: hasUltra)
+        let resolvedParakeet = SpeechLanguagePlan.current.stopgapChoice(hasV2Cached: hasV2, hasUltraCached: hasUltra)
+            ?? plannedParakeet
         ParakeetLocalSTT.setActiveChoice(resolvedParakeet)
         self.parakeetModelChoice = resolvedParakeet
 
         refreshKeychainStatus()
         self.isParakeetInstalled = ParakeetLocalSTT.isModelDownloaded(resolvedParakeet)
         self.isSileroVADInstalled = SileroVADController.isModelCachedOnDisk()
-        self.isSmartTurnInstalled = SmartTurnController.isModelCachedOnDisk()
         self.isSpeakerModelInstalled = SpeakerVerifierController.isModelCachedOnDisk()
         self.isSpeakerEnrolled = SpeakerVerifierController.shared.isEnrolled
         self.isEnhancerModelInstalled = SpeechEnhancerController.isModelCachedOnDisk()
@@ -942,6 +908,16 @@ public final class AppState: ObservableObject {
             self.monthlyUsageBuckets = pruned
             self.monthlyUsageStats = RollingUsageLedger.aggregate(pruned)
         }
+        self.dailySpendLimitUSD = SpendingGuard.sanitizedDailyLimit(defaults.object(forKey: "jarvis.dailySpendLimitUSD") as? Double)
+        SensitiveSiteGuard.shared.updateUserEntries(excludedAppNamesList())
+    }
+
+    /// The Hidden apps and sites list on a fresh install.
+    public nonisolated static let defaultHiddenApps = "1Password, Passwords, Keychain Access, Bitwarden, Signal"
+
+    /// Estimated paid-model spend so far today (local models count as $0).
+    public var todaySpendUSD: Double {
+        RollingUsageLedger.spend(onDay: RollingUsageLedger.dayKey(for: Date()), in: monthlyUsageBuckets)
     }
 
     // MARK: - Phase changes (stage timings, error presentation, VoiceOver)
@@ -1043,8 +1019,10 @@ public final class AppState: ObservableObject {
             .filter { !$0.isEmpty }
     }
 
+    /// Adds an app or a site to the hidden list. A web address is stored as its host ("https://www.mybank.com/login"
+    /// becomes "mybank.com").
     public func addExcludedApp(_ name: String) {
-        let trimmed = name.trimmingCharacters(in: .whitespacesAndNewlines)
+        let trimmed = SensitiveSites.storedEntry(name.replacingOccurrences(of: ",", with: " "))
         guard !trimmed.isEmpty else { return }
         var list = excludedAppNamesList()
         if !list.contains(where: { $0.caseInsensitiveCompare(trimmed) == .orderedSame }) {
@@ -1088,15 +1066,13 @@ public final class AppState: ObservableObject {
         }
     }
 
-    public func resetMonthlyUsage() {
-        monthlyUsageBuckets.removeAll()
-        monthlyUsageStats = TokenUsageStats()
-        UserDefaults.standard.removeObject(forKey: Self.monthlyUsageKey)
-    }
-
     private static let logWriteQueue = DispatchQueue(label: "com.kenveroworks.benson.eventlog", qos: .utility)
 
+    /// True inside a test run, which must never replace the log of the Benson installed on this Mac.
+    private nonisolated static let isRunningTests = NSClassFromString("XCTestCase") != nil
+
     private nonisolated static func writeLogSnapshotToDisk(_ snapshot: String) {
+        guard !isRunningTests else { return }
         let fm = FileManager.default
         let logDir = fm.homeDirectoryForCurrentUser.appendingPathComponent("Library/Logs/Benson", isDirectory: true)
         try? fm.createDirectory(at: logDir, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
@@ -1302,7 +1278,7 @@ public final class AppState: ObservableObject {
         }
     }
 
-    /// Keyless, zero-permission offline visual tour showcasing Benson's orb, cursor arc, hand-drawn overlay, and reply card.
+    /// Keyless, zero-permission offline visual tour showcasing Benson's bar, cursor arc, hand-drawn overlay, and reply card.
     public func playOfflineDemoTour() {
         guard phase == .sleeping, pendingConfirmation == nil else { return }
         demoTourTask?.cancel()
@@ -1427,7 +1403,11 @@ public final class AppState: ObservableObject {
         var resolvedActionLabel = actionLabel
         var resolvedAction = action
         var minimumSeconds: Double = 0
-        let friendly = isError ? nil : ErrorPresenter.present(rawReply: rawTrimmed, provider: providerChoice)
+        let friendly = isError ? nil : ErrorPresenter.present(
+            rawReply: rawTrimmed,
+            provider: providerChoice,
+            openRouterRouting: activeOpenRouterRouting
+        )
         let isErrorReply = isError || friendly != nil
         if let friendly {
             spokenText = friendly.message

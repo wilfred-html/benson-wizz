@@ -256,6 +256,10 @@ public interface ISoundCuePlayer : IDisposable
     void Play(SoundCue cue);
 }
 
+/// <summary>
+/// The system speech engine (Windows Speech on Windows; none on Linux). It hears everything only when the Earlybird
+/// weights are missing, and transcribes commands in a language the voice pack does not cover.
+/// </summary>
 public interface IWindowsSpeechEngine : IDisposable
 {
     event Action<string, bool>? TranscriptReceived;
@@ -265,6 +269,16 @@ public interface IWindowsSpeechEngine : IDisposable
     void FeedAudio16k(ReadOnlySpan<short> pcm16k);
     void ResetBuffer();
     void Flush();
+
+    /// <summary>Two-letter codes of the languages the engine can transcribe on this computer.</summary>
+    IReadOnlySet<string> InstalledLanguages => new HashSet<string>(StringComparer.Ordinal);
+
+    /// <summary>
+    /// Transcribes a recorded 16 kHz mono command in <paramref name="languageTag"/> ("ja-JP"). Null when the engine
+    /// has no recognizer for it or heard nothing.
+    /// </summary>
+    Task<string?> TranscribePcm16Async(short[] pcm16k, string languageTag, CancellationToken ct = default) =>
+        Task.FromResult<string?>(null);
 }
 
 public interface IOverlayHost

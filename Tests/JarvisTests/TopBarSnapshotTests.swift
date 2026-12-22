@@ -89,12 +89,41 @@ final class TopBarSnapshotTests: XCTestCase {
                 s.isWakeListeningEnabled = true
                 s.isSessionAwake = true
             },
+            Scenario(name: "mic-off", display: .plain, hovered: true, expectedForm: .full) { s in
+                s.isWakeListeningEnabled = false
+            },
+            Scenario(name: "listening", display: .plain, expectedForm: .full) { s in
+                s.phase = .listening
+                VoiceMeterState.shared.update(0.5)
+            },
+            Scenario(name: "hearing", display: .plain, expectedForm: .full) { s in
+                s.phase = .listening
+                VoiceMeterState.shared.update(0.8)
+                LiveCaptionState.shared.update(confirmed: "Open my calendar and", uncertain: "find")
+            },
+            Scenario(name: "thinking", display: .plain, expectedForm: .full) { s in
+                s.phase = .thinking
+            },
+            Scenario(name: "acting", display: .plain, expectedForm: .full) { s in
+                s.phase = .acting
+                s.liveStatusText = "Opening"
+                s.liveStatusTarget = "Mail"
+            },
+            Scenario(name: "error", display: .plain, expectedForm: .full) { s in
+                s.phase = .error
+                s.errorPillLabel = "Offline"
+            },
+            Scenario(name: "recording", display: .plain, expectedForm: .full) { s in
+                s.isScreenRecording = true
+            },
             Scenario(name: "working", expectedForm: .full) { s in
                 s.phase = .acting
                 s.liveStatusText = "Waiting"
             },
             Scenario(name: "paused", expectedForm: .full) { s in
                 s.pausedByUserTakeover = true
+                s.liveStatusText = PausePolicy.pausedStatusLabel
+                s.phase = .acting
             },
             Scenario(name: "undo", expectedForm: .full) { s in
                 s.lastTaskUndoSummary = "Closed 2 tabs"
@@ -218,6 +247,10 @@ final class TopBarSnapshotTests: XCTestCase {
         state.errorPillLabel = nil
         state.liveStatusText = ""
         state.isSessionAwake = false
+        state.isScreenRecording = false
+        state.isWakeListeningEnabled = true
+        VoiceMeterState.shared.update(0)
+        LiveCaptionState.shared.clear()
         state.phase = .sleeping
     }
 

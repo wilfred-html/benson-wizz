@@ -41,9 +41,15 @@ struct OpenRouterModelPicker: View {
             }
 
             if failed {
-                Text("Couldn’t refresh OpenRouter models. Your selection is saved.")
+                Text(models.isEmpty
+                     ? "Couldn’t refresh OpenRouter models. Your selection is saved."
+                     : "Couldn’t refresh OpenRouter models. Showing the last saved list.")
                     .font(.caption)
                     .foregroundStyle(.orange)
+            } else if loading && !models.isEmpty {
+                Text("Refreshing saved models…")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
             } else if !loading && !models.contains(where: { $0.id == selection }) {
                 Text("This model is no longer listed. Choose another model.")
                     .font(.caption)
@@ -90,6 +96,11 @@ struct OpenRouterModelPicker: View {
         .task(id: refreshID) {
             loading = true
             failed = false
+            if models.isEmpty {
+                let cached = await OpenRouterCatalog.cachedModels()
+                guard !Task.isCancelled else { return }
+                models = cached
+            }
             do {
                 let catalog = try await OpenRouterCatalog.fetchCatalog()
                 guard !Task.isCancelled else { return }

@@ -1,0 +1,12 @@
+<!doctype html>
+<html lang="en">
+<head><meta charset="utf-8"><title>Inner frame</title></head>
+<body style="font: 14px -apple-system, sans-serif; margin: 8px;">
+  <button id="frame-button" type="button">Frame action</button>
+  <script>
+    document.getElementById('frame-button').addEventListener('click', () => {
+      parent.document.getElementById('status').textContent = 'frame clicked';
+    });
+  </script>
+</body>
+</html>

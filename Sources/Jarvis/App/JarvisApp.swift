@@ -15,6 +15,8 @@ public final class JarvisAppDelegate: NSObject, NSApplicationDelegate, NSPopover
     private var memTimer: Task<Void, Never>?
     private var appBeforePopover: NSRunningApplication?
     private var parakeetUnloadTask: Task<Void, Never>?
+    private var liveBufferStopTask: Task<Void, Never>?
+    private var liveBufferRecheckTask: Task<Void, Never>?
     private var updateCheckTask: Task<Void, Never>?
     private var updateQuestionTask: Task<Void, Never>?
     private var isQuitting = false
@@ -29,6 +31,7 @@ public final class JarvisAppDelegate: NSObject, NSApplicationDelegate, NSPopover
 
     public func applicationWillTerminate(_ notification: Notification) {
         LocalClickServer.terminateForAppExit()
+        BrowserBridge.shared.stop()
         // A relaunch for an update comes straight here, without `quitApp`.
         AppState.shared.flushLogsNow()
     }
@@ -37,6 +40,16 @@ public final class JarvisAppDelegate: NSObject, NSApplicationDelegate, NSPopover
         let state = AppState.shared
         DispatchQueue.global(qos: .utility).async {
             LocalClickServer.cleanUpStaleServer()
+            // The browser extension's local socket, and its host registered with each Chromium browser.
+            BrowserBridge.shared.start()
+        }
+        if state.providerChoice == .openRouter {
+            // Public lists behind Benson's per-model OpenRouter routing; requests never wait for them.
+            OpenRouterPrivacyStore.shared.refreshIfStale()
+        }
+        // An install from before the vision-only projector makes it once now (see LocalClickModelStore).
+        if LocalClickModelFiles.needsVisionStrip() {
+            _ = LocalClickModelStore.shared
         }
 
         setupMenuBarAndPopover()
@@ -83,6 +96,9 @@ public final class JarvisAppDelegate: NSObject, NSApplicationDelegate, NSPopover
         WakeAndSTTManager.shared.onEmergencyStop = {
             JarvisOrchestrator.shared.emergencyStop(reason: "Voice STOP received.")
         }
+        WakeAndSTTManager.shared.onQuickUndo = {
+            JarvisOrchestrator.shared.undoLastTask()
+        }
         WakeAndSTTManager.shared.onSleepListening = {
             JarvisOrchestrator.shared.sleepListening()
         }
@@ -103,8 +119,11 @@ public final class JarvisAppDelegate: NSObject, NSApplicationDelegate, NSPopover
             pushToTalk: state.pushToTalkTrigger
         )
         InputInjector.shared.startHardwareMonitor()
-        SileroVADController.shared.setEnabled(state.useSileroVAD)
-        SmartTurnController.shared.setEnabled(state.useSmartTurn)
+        // Smart speech detection is always on (basic detection covers the gap until it is downloaded).
+        SileroVADController.shared.setEnabled(true)
+        // Smart Turn ships with the app and is always on (it only ever lets Benson commit sooner).
+        SmartTurnController.shared.setEnabled(true)
+        SmartTurnController.removeLegacyDownloadIfBundled()
 
         SpeakerVerifierController.shared.onStateChanged = {
             let verifier = SpeakerVerifierController.shared
@@ -125,8 +144,11 @@ public final class JarvisAppDelegate: NSObject, NSApplicationDelegate, NSPopover
         }
         SpeechEnhancerController.shared.setEnabled(state.useSpeechEnhancement)
 
-        OpenAIClient.shared.useFastMode = state.useOpenAIFastMode
-        OpenAIClient.shared.useWebSocketMode = state.useOpenAIWebSocket
+        // OpenAI's WebSocket transport is a developer experiment with no switch:
+        // `defaults write com.kenveroworks.benson jarvis.useOpenAIWebSocket -bool YES`.
+        OpenAIClient.shared.useWebSocketMode = UserDefaults.standard.bool(forKey: "jarvis.useOpenAIWebSocket")
+        // A bank or password manager site in the front browser tab hides that browser like a hidden app.
+        SensitiveSiteGuard.shared.startMonitoring()
 
         Task {
             // Skips Speech Recognition prompt when Earlybird is on disk (.earlybird/.parakeet)
@@ -150,8 +172,7 @@ public final class JarvisAppDelegate: NSObject, NSApplicationDelegate, NSPopover
             let needsVoicePack = OnboardingWindowController.needsVoicePack(
                 sttMode: state.sttMode,
                 isParakeetInstalled: state.isParakeetInstalled,
-                isSileroVADInstalled: state.isSileroVADInstalled,
-                useSileroVAD: state.useSileroVAD
+                isSileroVADInstalled: state.isSileroVADInstalled
             )
             if let startStep = OnboardingWindowController.autoPresentStep(
                 hasCompletedOnboarding: state.hasCompletedOnboarding,
@@ -169,7 +190,21 @@ public final class JarvisAppDelegate: NSObject, NSApplicationDelegate, NSPopover
                     self.showPopover()
                 }
             }
+            // Setup does not wait for the voice pack; a download it started finishes in the background.
+            OnboardingWindowController.resumeBackgroundVoicePackIfNeeded(state)
+            // An English speaker with only Ultra on disk gets v2 in the background (Ultra stands in meanwhile).
+            if state.hasCompletedOnboarding {
+                ParakeetLocalSTT.shared.upgradeToPlannedModelIfNeeded()
+            }
         }
+
+        state.$isParakeetDownloading
+            .combineLatest(state.$isParakeetInstalled, state.$isSileroVADDownloading, state.$isSileroVADInstalled)
+            .receive(on: RunLoop.main)
+            .sink { _, _, _, _ in
+                OnboardingWindowController.shared.trackBackgroundVoicePack(AppState.shared)
+            }
+            .store(in: &cancellables)
 
         state.$phase
             .combineLatest(state.$isWakeListeningEnabled, state.$isSessionAwake, state.$activeWatcherSummary)
@@ -210,10 +245,10 @@ public final class JarvisAppDelegate: NSObject, NSApplicationDelegate, NSPopover
 
         // A changed microphone preference restarts capture on the chosen device.
         state.$preferredInputDeviceUID
-            .combineLatest(state.$preferBuiltInMicWithBluetooth)
             .dropFirst()
+            .removeDuplicates()
             .receive(on: RunLoop.main)
-            .sink { _, _ in
+            .sink { _ in
                 WakeAndSTTManager.shared.applyInputDevicePreferenceChange()
             }
             .store(in: &cancellables)
@@ -227,48 +262,14 @@ public final class JarvisAppDelegate: NSObject, NSApplicationDelegate, NSPopover
             }
             .store(in: &cancellables)
 
-        // Run lightweight 2 FPS SCStream ring buffer while awake, dynamically boosting to 12 FPS strictly during `.acting` / settle,
-        // plus opt-in C9 RAM-only System Audio Ear (purged immediately on sleep or toggle-off!).
+        // The live screen stream (2 FPS, 12 FPS while acting) and the opt-in RAM-only System Audio Ear follow
+        // `ScreenCaptureResidency`: running while Benson listens, thinks or acts; kept warm for at most 30 s while the
+        // session is awake but idle (no background OCR); stopped the moment Benson goes dormant.
         state.$isSessionAwake
-            .combineLatest(state.$enablePrivacyShield, state.$excludedPrivacyApps)
-            .combineLatest(state.$enableSystemAudioEar, state.$systemAudioBufferSeconds)
+            .combineLatest(state.$phase, state.$excludedPrivacyApps, state.$enableSystemAudioEar)
             .receive(on: RunLoop.main)
-            .sink { combined, audioEar, audioSecs in
-                let (isAwake, privacyOn, _) = combined
-                if !audioEar {
-                    ScreenVisionEngine.shared.purgeSystemAudioBuffer()
-                }
-                if isAwake {
-                    let excluded = privacyOn ? AppState.shared.excludedAppNameSet() : Set<String>()
-                    ScreenVisionEngine.shared.startLiveBuffer(
-                        privacyShieldEnabled: privacyOn,
-                        excludedAppNames: excluded,
-                        captureSystemAudio: audioEar,
-                        audioBufferSeconds: audioSecs
-                    )
-                } else {
-                    ScreenVisionEngine.shared.stopLiveBuffer()
-                }
-            }
-            .store(in: &cancellables)
-
-        // C1: Live CoreML Silero VAD enable/disable toggle (graceful automatic fallback to local RMS VAD)
-        state.$useSileroVAD
-            .dropFirst()
-            .removeDuplicates()
-            .receive(on: RunLoop.main)
-            .sink { enabled in
-                SileroVADController.shared.setEnabled(enabled)
-            }
-            .store(in: &cancellables)
-
-        // Opt-in CoreML Smart Turn v3.2 prosodic end-of-turn detector (off by default)
-        state.$useSmartTurn
-            .dropFirst()
-            .removeDuplicates()
-            .receive(on: RunLoop.main)
-            .sink { enabled in
-                SmartTurnController.shared.setEnabled(enabled)
+            .sink { [weak self] isAwake, phase, _, audioEar in
+                self?.syncLiveScreenBuffer(isAwake: isAwake, phase: phase, audioEar: audioEar)
             }
             .store(in: &cancellables)
 
@@ -289,29 +290,6 @@ public final class JarvisAppDelegate: NSObject, NSApplicationDelegate, NSPopover
             .receive(on: RunLoop.main)
             .sink { enabled in
                 SpeechEnhancerController.shared.setEnabled(enabled)
-            }
-            .store(in: &cancellables)
-
-        // Opt-in OpenAI Responses API Fast Mode (service_tier: fast)
-        state.$useOpenAIFastMode
-            .dropFirst()
-            .removeDuplicates()
-            .receive(on: RunLoop.main)
-            .sink { enabled in
-                OpenAIClient.shared.useFastMode = enabled
-            }
-            .store(in: &cancellables)
-
-        // Opt-in OpenAI Responses API persistent WebSocket mode (off by default; auto-falls back to REST)
-        state.$useOpenAIWebSocket
-            .dropFirst()
-            .removeDuplicates()
-            .receive(on: RunLoop.main)
-            .sink { enabled in
-                OpenAIClient.shared.useWebSocketMode = enabled
-                if !enabled {
-                    OpenAIClient.shared.resetWebSocketSession()
-                }
             }
             .store(in: &cancellables)
 
@@ -344,23 +322,9 @@ public final class JarvisAppDelegate: NSObject, NSApplicationDelegate, NSPopover
         // for a reload, then unloads (~45 MB idle RAM). In Low Power Mode or under thermal pressure it
         // unloads right away.
         state.$isSessionAwake
-            .combineLatest(state.$sttMode)
             .receive(on: RunLoop.main)
-            .sink { [weak self] isAwake, mode in
-                self?.syncParakeetResidency(isAwake: isAwake, mode: mode)
-            }
-            .store(in: &cancellables)
-
-        // Live-switch Earlybird-29M streaming engine when user changes Transcription mode in Settings.
-        state.$sttMode
-            .dropFirst()
-            .removeDuplicates()
-            .receive(on: RunLoop.main)
-            .sink { mode in
-                if !mode.usesEarlybirdTriggerWhenAvailable {
-                    EarlybirdLocalSTT.shared.unloadFromMemory()
-                }
-                WakeAndSTTManager.shared.syncSTTMode()
+            .sink { [weak self] isAwake in
+                self?.syncParakeetResidency(isAwake: isAwake, mode: AppState.shared.sttMode)
             }
             .store(in: &cancellables)
 
@@ -725,7 +689,7 @@ public final class JarvisAppDelegate: NSObject, NSApplicationDelegate, NSPopover
     private func refreshMenuBarAppearance() {
         guard let button = statusItem?.button else { return }
         let state = AppState.shared
-        let symbolName: String
+        let symbolName: String?
         switch state.phase {
         case .sleeping:
             if state.activeWatcherSummary != nil {
@@ -735,7 +699,7 @@ public final class JarvisAppDelegate: NSObject, NSApplicationDelegate, NSPopover
             } else if !state.isWakeListeningEnabled || state.isListeningPausedForLock {
                 symbolName = "waveform.slash"
             } else {
-                symbolName = state.isSessionAwake ? "waveform.circle.fill" : "waveform.circle"
+                symbolName = state.isSessionAwake ? "waveform.circle.fill" : nil
             }
         case .listening: symbolName = "mic.circle.fill"
         case .thinking: symbolName = "sparkles"
@@ -743,9 +707,11 @@ public final class JarvisAppDelegate: NSObject, NSApplicationDelegate, NSPopover
         case .confirming: symbolName = "exclamationmark.triangle.fill"
         case .error: symbolName = "xmark.circle.fill"
         }
-        if let img = NSImage(systemSymbolName: symbolName, accessibilityDescription: "Benson") {
-            img.isTemplate = true
-            button.image = img
+        // At rest it is Benson's own mark; every other state has its symbol.
+        let image = symbolName.map { NSImage(systemSymbolName: $0, accessibilityDescription: "Benson") } ?? BensonMark.menuBarImage
+        if let image {
+            image.isTemplate = true
+            button.image = image
             button.imagePosition = .imageLeading
         }
         // A small arrow marks an available update without the user having to open Settings.
@@ -815,10 +781,79 @@ public final class JarvisAppDelegate: NSObject, NSApplicationDelegate, NSPopover
         }
     }
 
+    // MARK: - Live screen stream residency
+
+    /// Starts, keeps warm or stops the live screen stream (`ScreenCaptureResidency`). The stop after the warm window
+    /// is armed once per idle stretch, so phase changes inside it do not keep extending it.
+    private func syncLiveScreenBuffer(isAwake: Bool, phase: JarvisPhase, audioEar: Bool) {
+        let engine = ScreenVisionEngine.shared
+        if !audioEar {
+            engine.purgeSystemAudioBuffer()
+        }
+        let decision = ScreenCaptureResidency.decide(
+            isSessionAwake: isAwake,
+            phase: phase,
+            hasRunningTask: JarvisOrchestrator.shared.hasRunningTask
+        )
+        switch decision {
+        case .run:
+            liveBufferStopTask?.cancel()
+            liveBufferStopTask = nil
+            let state = AppState.shared
+            let privacyOn = state.enablePrivacyShield
+            engine.startLiveBuffer(
+                privacyShieldEnabled: privacyOn,
+                excludedAppNames: privacyOn ? state.excludedAppNameSet() : Set<String>(),
+                captureSystemAudio: audioEar,
+                audioBufferSeconds: state.systemAudioBufferSeconds
+            )
+            engine.setBackgroundFramePreparation(true)
+            // Smart waiting reads the same frames, so it knows what was already moving before a step.
+            SettleDetector.shared.start()
+            if phase == .sleeping || phase == .error {
+                // A task is still winding down while the phase is already idle: look again once it has ended.
+                liveBufferRecheckTask?.cancel()
+                liveBufferRecheckTask = Task { @MainActor [weak self] in
+                    try? await Task.sleep(nanoseconds: 2_000_000_000)
+                    guard !Task.isCancelled, let self else { return }
+                    let state = AppState.shared
+                    self.syncLiveScreenBuffer(isAwake: state.isSessionAwake, phase: state.phase, audioEar: state.enableSystemAudioEar)
+                }
+            }
+        case .warmFor(let seconds):
+            engine.setBackgroundFramePreparation(false)
+            guard engine.isLiveBufferRunning, liveBufferStopTask == nil else { return }
+            liveBufferStopTask = Task { @MainActor [weak self] in
+                try? await Task.sleep(nanoseconds: UInt64(seconds * 1_000_000_000))
+                guard !Task.isCancelled, let self else { return }
+                self.liveBufferStopTask = nil
+                let state = AppState.shared
+                if case .warmFor = ScreenCaptureResidency.decide(
+                    isSessionAwake: state.isSessionAwake,
+                    phase: state.phase,
+                    hasRunningTask: JarvisOrchestrator.shared.hasRunningTask
+                ) {
+                    ScreenVisionEngine.shared.stopLiveBuffer()
+                    state.appendLog("Screen capture stopped after \(Int(seconds)) s idle")
+                }
+            }
+        case .stopNow:
+            liveBufferStopTask?.cancel()
+            liveBufferStopTask = nil
+            engine.setBackgroundFramePreparation(false)
+            engine.purgeSystemAudioBuffer()
+            if engine.isLiveBufferRunning {
+                engine.stopLiveBuffer()
+            }
+        }
+    }
+
     // MARK: - Parakeet residency
 
     private func syncParakeetResidency(isAwake: Bool, mode: STTProviderMode) {
-        let usesParakeet = (mode == .parakeet || mode == .earlybird)
+        // In a language the voice pack does not cover, Apple's speech recognition transcribes commands instead.
+        let usesParakeet = (mode == .parakeet || mode == .earlybird || ParakeetLocalSTT.isModelDownloaded())
+            && SpeechLanguagePlan.current.usesVoicePack
         parakeetUnloadTask?.cancel()
         parakeetUnloadTask = nil
         switch ParakeetResidency.decide(isSessionAwake: isAwake, modeUsesParakeet: usesParakeet, power: .current) {

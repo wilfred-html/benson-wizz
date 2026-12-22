@@ -11,6 +11,8 @@ let package = Package(
     ],
     products: [
         .executable(name: "Jarvis", targets: ["Jarvis"]),
+        // Native messaging host for the browser extension (Benson.app/Contents/Helpers/benson-browser-host).
+        .executable(name: "BensonBrowserHost", targets: ["BensonBrowserHost"]),
         .library(name: "JarvisCore", targets: ["JarvisCore"])
     ],
     dependencies: [
@@ -25,11 +27,22 @@ let package = Package(
         .package(url: "https://github.com/sparkle-project/Sparkle", from: "2.11.0")
     ],
     targets: [
+        // Foundation only: the browser protocol, framing and local socket, shared by the app and the host.
+        .target(
+            name: "BrowserBridgeKit",
+            path: "Sources/BrowserBridgeKit"
+        ),
+        .executableTarget(
+            name: "BensonBrowserHost",
+            dependencies: ["BrowserBridgeKit"],
+            path: "Sources/BensonBrowserHost"
+        ),
         .target(
             name: "JarvisCore",
             dependencies: [
                 .product(name: "FluidAudio", package: "FluidAudio"),
-                .product(name: "Sparkle", package: "Sparkle")
+                .product(name: "Sparkle", package: "Sparkle"),
+                "BrowserBridgeKit"
             ],
             path: "Sources/Jarvis",
             exclude: ["LipSync"],
@@ -49,7 +62,9 @@ let package = Package(
                 .linkedFramework("ApplicationServices"),
                 .linkedFramework("Security"),
                 .linkedFramework("QuartzCore"),
-                .linkedFramework("Carbon")
+                .linkedFramework("Carbon"),
+                .linkedFramework("EventKit"),
+                .linkedFramework("Contacts")
             ]
         ),
         .executableTarget(
@@ -67,7 +82,7 @@ let package = Package(
         ),
         .testTarget(
             name: "JarvisTests",
-            dependencies: ["JarvisCore"],
+            dependencies: ["JarvisCore", "BrowserBridgeKit", "BensonBrowserHost"],
             path: "Tests/JarvisTests"
         )
     ]

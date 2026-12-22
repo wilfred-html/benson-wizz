@@ -4,6 +4,34 @@ import Combine
 import QuartzCore
 import SwiftUI
 
+/// The user's words in the unified top bar while they speak (`LivePreviewText`): agreed words, then a dimmed tail.
+/// Observes ONLY live hearing text so partial speech updates never redraw `AppState` or unrelated bar controls.
+@MainActor
+public final class LiveCaptionState: ObservableObject {
+    public static let shared = LiveCaptionState()
+
+    @Published public private(set) var confirmedText: String = ""
+    @Published public private(set) var uncertainText: String = ""
+
+    public var hasText: Bool {
+        !confirmedText.isEmpty || !uncertainText.isEmpty
+    }
+
+    private init() {}
+
+    public func update(confirmed: String, uncertain: String) {
+        let safeConfirmed = confirmed.isEmpty ? "" : PrivacyRedactor.redactText(confirmed)
+        let safeUncertain = uncertain.isEmpty ? "" : PrivacyRedactor.redactText(uncertain)
+        if confirmedText != safeConfirmed { confirmedText = safeConfirmed }
+        if uncertainText != safeUncertain { uncertainText = safeUncertain }
+    }
+
+    public func clear() {
+        if !confirmedText.isEmpty { confirmedText = "" }
+        if !uncertainText.isEmpty { uncertainText = "" }
+    }
+}
+
 /// Display state of Benson's single unified top floating bar.
 public enum UnifiedBarDisplayMode: Equatable, Sendable {
     case hidden
@@ -75,9 +103,9 @@ private final class UnifiedBarState: ObservableObject {
 
 /// Unified pure-black top morphing command & status bar:
 /// - Ready / Open-Mic: compact always-available input prompt ("Ask Benson…") + live voice indicator
-///   inside the bar (calm when asleep, sky-blue & voice-reactive bars when open-mic is active)
+///   inside the bar (Benson's mark: still when asleep, its rings follow the voice when open-mic is active)
 /// - Typing / Steering: expands smoothly in place to accept typed commands or live mid-task steering
-/// - Working: morphs in place into Benson's inline luminous 5-petal blue orb + fixed-vocabulary status
+/// - Working: morphs in place into Benson's mark (it moves with the state) + fixed-vocabulary status
 ///   verb ("Listening", "Thinking", "Opening YouTube", "Clicking", "Paused") + Stop / Resume / Dismiss
 /// - Guide Mode, Undo chip, SafetyGate Confirm popover, and Background Browser Mini-PiP all share the same surface
 /// - Live Stealth on Screen Share (`sharingType = .none` while typing or when Stealth is enabled)
@@ -100,11 +128,10 @@ public final class StatusPillController: NSObject, NSWindowDelegate {
     private static let barEdgePadding: CGFloat = 6
     /// Transparent space on the far side of the bar. Nothing is drawn there: the bar has no shadow.
     private static let barFarPadding: CGFloat = 8
-    /// Space the confirmation card and the background tab preview need next to the bar.
-    private static let confirmCardExtent: CGFloat = 310
+    /// Space the background tab preview needs next to the bar.
     private static let backgroundTabCardExtent: CGFloat = 166
     /// Widths of what can sit next to the bar, so it can be kept on screen.
-    nonisolated static let confirmCardWidth: CGFloat = 336
+    nonisolated static let confirmCardWidth: CGFloat = ConfirmCard.width
     nonisolated static let backgroundTabCardWidth: CGFloat = 192
     nonisolated static let pausedRowWidth: CGFloat = 344
     nonisolated static let undoRowMaxWidth: CGFloat = 296
@@ -168,6 +195,7 @@ public final class StatusPillController: NSObject, NSWindowDelegate {
     private var pointer: PointerSession?
     private var mouseUpMonitor: Any?
     private var layout: BarLayout?
+    private var measuredConfirmCard: (pending: PendingConfirmation, height: CGFloat)?
     private var lastAnnouncedRestFrame: CGRect?
     private var previousApp: NSRunningApplication?
     private var commandHistory: [String] = []
@@ -178,9 +206,11 @@ public final class StatusPillController: NSObject, NSWindowDelegate {
 
     /// Fixed, transcription-free set of 1-word action labels permitted in the floating status bar during `.acting`.
     public nonisolated static let allowedActingLabels: Set<String> = [
-        "Opening", "Clicking", "Typing", "Scrolling", "Searching", "Reading", "Waiting", "Working", "Noted",
+        "Opening", "Clicking", "Typing", "Scrolling", "Searching", "Reading", "Waiting", "Working", "Noted", "Loaded",
         PausePolicy.pausedStatusLabel
     ]
+
+    public nonisolated static let voiceHoldLabel = "Listening"
 
     /// Resolves the floating status title to a strict fixed-word vocabulary so spoken user transcripts
     /// or arbitrary target strings never flash inside the bar.
@@ -192,7 +222,8 @@ public final class StatusPillController: NSObject, NSWindowDelegate {
         isGuideActive: Bool,
         guideProgressLabel: String,
         liveStatusTarget: String = "",
-        errorLabel: String? = nil
+        errorLabel: String? = nil,
+        isHoldingForVoice: Bool = false
     ) -> String {
         if let cd = recordingCountdown, cd > 0 {
             return "Recording in \(cd)…"
@@ -205,6 +236,10 @@ public final class StatusPillController: NSObject, NSWindowDelegate {
             let clean = errorLabel.trimmingCharacters(in: .whitespacesAndNewlines)
             return clean.isEmpty ? "Error" : String(clean.prefix(24))
         }
+        // The user is speaking mid-task: Benson waits for them, calmly.
+        if isHoldingForVoice && (phase == .thinking || phase == .acting) {
+            return voiceHoldLabel
+        }
         switch phase {
         case .listening:
             return "Listening"
@@ -215,12 +250,13 @@ public final class StatusPillController: NSObject, NSWindowDelegate {
             guard allowedActingLabels.contains(live) else { return "Working" }
             // Verb plus a known app or site ("Opening YouTube"). The target only ever comes from
             // Benson's own table of apps and sites, never from the transcript or the screen.
-            if live == "Opening", let target = sanitizedPillTarget(liveStatusTarget) {
-                return "Opening \(target)"
+            // "Loaded morning setup" carries the name the user gave that skill.
+            if live == "Opening" || live == "Loaded", let target = sanitizedPillTarget(liveStatusTarget) {
+                return "\(live) \(target)"
             }
             return live
         case .confirming:
-            return "Confirm action"
+            return "Waiting for you"
         case .error:
             return "Error"
         case .sleeping:
@@ -564,8 +600,12 @@ public final class StatusPillController: NSObject, NSWindowDelegate {
 
     /// Synchronously show/update the unified bar on the current MainActor turn.
     public func syncNow(appState: AppState = .shared) {
+        guard isDisplayEnabled else { return }
         sync(appState: appState)
     }
+
+    /// False in tests that run the voice loop: the bar never appears on the screen of whoever runs them.
+    var isDisplayEnabled = true
 
     // MARK: - Inline Command & Steering Bar API
 
@@ -877,11 +917,6 @@ public final class StatusPillController: NSObject, NSWindowDelegate {
         )
     }
 
-    /// The display the bar is on, for Settings.
-    public var currentDisplayKey: String? {
-        layout?.screen.key ?? resolvePlacement(appState: .shared, adoptPinned: false)?.screen.key
-    }
-
     /// Puts the bar back at top center on every display.
     public func moveToTopCenter() {
         cancelPointerSession()
@@ -960,24 +995,27 @@ public final class StatusPillController: NSObject, NSWindowDelegate {
         return Self.compactPanelWidth
     }
 
-    /// Lines a command takes on the confirmation card. Two for short ones, more for a long one, because
-    /// nobody should approve the end of a command they cannot see.
-    nonisolated static func confirmPreviewLines(_ preview: String) -> Int {
-        let wrapped = preview.split(separator: "\n", omittingEmptySubsequences: false)
-            .reduce(0) { $0 + max(1, ($1.count + 39) / 40) }
-        return min(max(wrapped, 2), 10)
-    }
-
     /// The confirmation card or the background tab preview, when one shows next to the bar.
     private func cardInfo(for appState: AppState) -> (width: CGFloat, extent: CGFloat)? {
-        if appState.pendingConfirmation != nil {
-            let extraLines = Self.confirmPreviewLines(appState.pendingConfirmation?.commandPreview ?? "") - 2
-            return (Self.confirmCardWidth, Self.confirmCardExtent + CGFloat(extraLines) * 14)
+        if let pending = appState.pendingConfirmation {
+            return (Self.confirmCardWidth, confirmCardHeight(for: pending) + Self.barFarPadding)
         }
         if appState.backgroundPiPThumbnail != nil && !barState.isTyping {
             return (Self.backgroundTabCardWidth, Self.backgroundTabCardExtent)
         }
         return nil
+    }
+
+    /// Measured once per question.
+    private func confirmCardHeight(for pending: PendingConfirmation) -> CGFloat {
+        if let measured = measuredConfirmCard, measured.pending == pending { return measured.height }
+        let height = ConfirmCard.height(
+            copy: ConfirmCopy(summary: pending.summary, reason: pending.reason, preview: pending.commandPreview),
+            canSay: AppState.shared.requireVoiceConfirmation,
+            canAlwaysAllow: pending.canAlwaysAllow
+        )
+        measuredConfirmCard = (pending, height)
+        return height
     }
 
     // MARK: - Placement
@@ -1627,10 +1665,52 @@ public final class StatusPillController: NSObject, NSWindowDelegate {
     var snapshotCardRect: CGRect? { layout?.cardRect }
 }
 
-// MARK: - Live Voice Indicator (Isolated 20 Hz Subview Inside Ready / Open-Mic Bar)
+// MARK: - Inline Live Voice Captions Subview (Isolated from AppState)
 
-/// Isolated ~20 Hz voice-reactive mic / audio-bars control observing ONLY `VoiceMeterState.shared`,
-/// so live audio bars inside the ready bar redraw strictly this 24x24 button at 0% idle cost when silent.
+/// Renders live heard words subtly inside the top bar while speaking (dimming uncertain trailing tokens),
+/// automatically falling back to the fixed status verb / resting prompt when silent.
+private struct LiveCaptionInlineView: View {
+    let fallbackText: String
+    let fallbackColor: Color
+    let fallbackWeight: Font.Weight
+
+    @ObservedObject private var caption = LiveCaptionState.shared
+
+    var body: some View {
+        if caption.hasText {
+            HStack(spacing: 0) {
+                if !caption.confirmedText.isEmpty {
+                    Text(caption.confirmedText)
+                        .font(.system(size: 12, weight: .medium))
+                        .foregroundStyle(Color.white.opacity(0.92))
+                }
+                if !caption.confirmedText.isEmpty && !caption.uncertainText.isEmpty {
+                    Text(" ")
+                        .font(.system(size: 12, weight: .regular))
+                }
+                if !caption.uncertainText.isEmpty {
+                    Text(caption.uncertainText)
+                        .font(.system(size: 12, weight: .regular))
+                        .foregroundStyle(Color.white.opacity(0.46))
+                }
+            }
+            .lineLimit(1)
+            .truncationMode(.head)
+            .accessibilityLabel("Hearing: \(caption.confirmedText) \(caption.uncertainText)")
+        } else {
+            Text(fallbackText)
+                .font(.system(size: 12.5, weight: fallbackWeight))
+                .foregroundStyle(fallbackColor)
+                .lineLimit(1)
+                .truncationMode(.tail)
+        }
+    }
+}
+
+// MARK: - Voice Button (Benson's Mark Inside the Ready / Open-Mic Bar)
+
+/// Benson's mark as the button that starts or stops listening. Its rings follow the voice while the
+/// microphone is open, and it turns gray while the microphone is off.
 private struct UnifiedVoiceIndicatorButton: View {
     let isOpenMic: Bool
     let isListeningEnabled: Bool
@@ -1638,77 +1718,21 @@ private struct UnifiedVoiceIndicatorButton: View {
     let isBarVisible: Bool
     let onTap: () -> Void
 
-    @ObservedObject private var voiceMeter = VoiceMeterState.shared
     @State private var isHovered: Bool = false
-    @State private var openMicPulse: Bool = false
-
-    private var audioLevel: CGFloat {
-        isOpenMic ? CGFloat(voiceMeter.level) : 0
-    }
-
-    private var isSpeaking: Bool {
-        isOpenMic && audioLevel >= 0.04
-    }
-
-    private var skyBlue: Color {
-        Color(red: 0.36, green: 0.78, blue: 1.0)
-    }
 
     var body: some View {
-        let reduceMotion = NSWorkspace.shared.accessibilityDisplayShouldReduceMotion
         let micAvailable = isListeningEnabled && !isPausedForLock
         Button(action: onTap) {
-            ZStack {
-                Circle()
-                    .fill(
-                        isOpenMic
-                            ? skyBlue.opacity(isSpeaking ? 0.24 : (isHovered ? 0.24 : 0.16))
-                            : Color.white.opacity(isHovered ? 0.15 : 0.08)
-                    )
-                    .overlay(
-                        Circle()
-                            .strokeBorder(
-                                isOpenMic ? skyBlue.opacity(isSpeaking ? 0.72 : 0.44) : Color.clear,
-                                lineWidth: 0.9
-                            )
-                    )
-                    .frame(width: 24, height: 24)
-                    .scaleEffect(isOpenMic && !isSpeaking && !reduceMotion && openMicPulse ? 1.06 : 1.0)
-
-                if isSpeaking {
-                    HStack(spacing: 1.8) {
-                        ForEach(0..<3, id: \.self) { idx in
-                            let weight: CGFloat = (idx == 1) ? 1.0 : 0.68
-                            let baseH: CGFloat = (idx == 1) ? 5.0 : 3.5
-                            let h = min(12.5, baseH + audioLevel * 8.5 * weight)
-                            Capsule()
-                                .fill(Color(red: 0.56, green: 0.88, blue: 1.0))
-                                .frame(width: 2.1, height: h)
-                        }
-                    }
-                    .animation(reduceMotion ? nil : .easeOut(duration: 0.07), value: audioLevel)
-                } else {
-                    Image(systemName: micAvailable ? "mic.fill" : "mic.slash.fill")
-                        .font(.system(size: 10.5, weight: .semibold))
-                        .foregroundStyle(
-                            isOpenMic
-                                ? Color(red: 0.48, green: 0.84, blue: 1.0)
-                                : Color.white.opacity(micAvailable ? (isHovered ? 0.92 : 0.64) : 0.36)
-                        )
-                }
-            }
-            .frame(width: 28, height: 28)
+            BensonMark(
+                size: UnifiedTopBarView.markSize,
+                palette: isOpenMic || micAvailable ? .blue : .gray,
+                motion: isOpenMic && isBarVisible ? .voice : .still,
+                strength: isOpenMic || isHovered ? 1 : 0.92
+            )
             .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
         .onHover { isHovered = $0 }
-        .onAppear { syncPulse(active: isOpenMic && isBarVisible && !reduceMotion) }
-        .onChange(of: isOpenMic) { _, awake in
-            syncPulse(active: awake && isBarVisible && !reduceMotion)
-        }
-        .onChange(of: isBarVisible) { _, visible in
-            syncPulse(active: isOpenMic && visible && !reduceMotion)
-        }
         .help(
             isOpenMic
                 ? "Listening for follow-ups. Click to sleep."
@@ -1720,200 +1744,6 @@ private struct UnifiedVoiceIndicatorButton: View {
                 : (micAvailable ? "Start voice command" : "Microphone off")
         )
         .accessibilityHint(isOpenMic ? "Stops open-mic listening" : "Starts listening immediately")
-    }
-
-    private func syncPulse(active: Bool) {
-        if active {
-            openMicPulse = false
-            withAnimation(.easeInOut(duration: 1.35).repeatForever(autoreverses: true)) {
-                openMicPulse = true
-            }
-        } else {
-            var tx = Transaction(animation: nil)
-            tx.disablesAnimations = true
-            withTransaction(tx) {
-                openMicPulse = false
-            }
-        }
-    }
-}
-
-// MARK: - Inline Luminous Voice-Reactive Orb
-
-/// Isolated ~20 Hz voice-reactive luminous 5-petal glass orb observing ONLY `VoiceMeterState.shared`,
-/// scaled cleanly to fit inline inside Benson's single compact top bar.
-private struct VoiceReactiveOrbView: View {
-    let phase: JarvisPhase
-    let isRecording: Bool
-    let isActive: Bool
-    var isError: Bool = false
-    var isPaused: Bool = false
-    @ObservedObject private var voiceMeter = VoiceMeterState.shared
-
-    @State private var orbitAngle: Double = 0
-    @State private var breatheScale: CGFloat = 1.0
-    @State private var isOrbitRunning: Bool = false
-
-    private var isListening: Bool { phase == .listening }
-    private var audioLevel: CGFloat { isListening ? CGFloat(voiceMeter.level) : 0 }
-
-    private var orbColors: (outer: Color, core: Color, rim: Color) {
-        if isError {
-            return (
-                Color(red: 1.0, green: 0.52, blue: 0.40),
-                Color(red: 0.90, green: 0.30, blue: 0.22),
-                Color(red: 1.0, green: 0.86, blue: 0.80)
-            )
-        }
-        if isRecording {
-            return (
-                Color(red: 1.0, green: 0.36, blue: 0.38),
-                Color(red: 0.90, green: 0.16, blue: 0.22),
-                Color(red: 1.0, green: 0.80, blue: 0.82)
-            )
-        }
-        if isPaused {
-            return (
-                Color(red: 1.0, green: 0.72, blue: 0.32),
-                Color(red: 0.95, green: 0.52, blue: 0.14),
-                Color(red: 1.0, green: 0.92, blue: 0.76)
-            )
-        }
-        switch phase {
-        case .listening:
-            return (
-                Color(red: 0.36, green: 0.78, blue: 1.0),
-                Color(red: 0.16, green: 0.56, blue: 0.98),
-                Color(red: 0.78, green: 0.94, blue: 1.0)
-            )
-        case .thinking:
-            return (
-                Color(red: 0.48, green: 0.70, blue: 1.0),
-                Color(red: 0.34, green: 0.52, blue: 0.98),
-                Color(red: 0.84, green: 0.90, blue: 1.0)
-            )
-        case .acting:
-            return (
-                Color(red: 0.34, green: 0.76, blue: 1.0),
-                Color(red: 0.14, green: 0.54, blue: 0.98),
-                Color(red: 0.80, green: 0.95, blue: 1.0)
-            )
-        case .confirming:
-            return (
-                Color(red: 1.0, green: 0.72, blue: 0.32),
-                Color(red: 0.95, green: 0.52, blue: 0.14),
-                Color(red: 1.0, green: 0.92, blue: 0.76)
-            )
-        default:
-            return (
-                Color(red: 0.40, green: 0.76, blue: 1.0),
-                Color(red: 0.20, green: 0.55, blue: 0.96),
-                Color(red: 0.82, green: 0.94, blue: 1.0)
-            )
-        }
-    }
-
-    private var baseGlowOpacity: Double {
-        if isRecording { return 0.48 }
-        switch phase {
-        case .listening: return 0.42
-        case .thinking: return 0.46
-        case .acting: return 0.38
-        case .confirming: return 0.50
-        default: return 0.34
-        }
-    }
-
-    var body: some View {
-        let reduceMotion = NSWorkspace.shared.accessibilityDisplayShouldReduceMotion
-        let glowOpacity = min(0.80, baseGlowOpacity + Double(audioLevel) * 0.32)
-        let petalOffset: CGFloat = 3.8 + (reduceMotion ? 0 : audioLevel * 1.4)
-        let reactiveBoost: CGFloat = reduceMotion ? 1.0 : (1.0 + audioLevel * 0.08)
-
-        ZStack {
-            Circle()
-                .fill(orbColors.outer.opacity(glowOpacity))
-                .frame(width: 26, height: 26)
-                .blur(radius: 4.5)
-                .animation(.easeInOut(duration: 0.25), value: phase)
-                .animation(.easeOut(duration: 0.08), value: audioLevel)
-
-            ZStack {
-                ZStack {
-                    ForEach(0..<5, id: \.self) { i in
-                        let rad = Double(i) * (360.0 / 5.0) * .pi / 180.0
-                        Circle()
-                            .fill(
-                                RadialGradient(
-                                    colors: [orbColors.rim.opacity(0.92), orbColors.outer.opacity(0.88), orbColors.core.opacity(0.75)],
-                                    center: .center,
-                                    startRadius: 1,
-                                    endRadius: 9
-                                )
-                            )
-                            .frame(width: 13.5, height: 13.5)
-                            .offset(x: CGFloat(cos(rad)) * petalOffset, y: CGFloat(sin(rad)) * petalOffset)
-                    }
-                }
-                .rotationEffect(.degrees(orbitAngle))
-
-                Circle()
-                    .fill(
-                        RadialGradient(
-                            colors: [orbColors.rim.opacity(0.95), orbColors.outer.opacity(0.92), orbColors.core],
-                            center: .topLeading,
-                            startRadius: 1.5,
-                            endRadius: 12
-                        )
-                    )
-                    .frame(width: 17, height: 17)
-            }
-            .scaleEffect(breatheScale)
-            .scaleEffect(reactiveBoost)
-            .animation(.easeOut(duration: 0.08), value: audioLevel)
-
-            OrbPointerEmblem(isListening: isListening, level: audioLevel)
-                .frame(width: 9, height: 9)
-                .shadow(color: Color.white.opacity(0.45), radius: 1.5, y: 0.5)
-        }
-        .frame(width: 26, height: 26)
-        .onAppear { syncOrbit(active: isActive && !isError && !isPaused) }
-        .onChange(of: isActive) { _, active in
-            syncOrbit(active: active && !isError && !isPaused)
-        }
-        .onChange(of: isError) { _, err in
-            syncOrbit(active: isActive && !err && !isPaused)
-        }
-        .onChange(of: isPaused) { _, paused in
-            syncOrbit(active: isActive && !isError && !paused)
-        }
-    }
-
-    private func syncOrbit(active: Bool) {
-        let shouldRun = active && !NSWorkspace.shared.accessibilityDisplayShouldReduceMotion
-        guard shouldRun != isOrbitRunning else { return }
-        isOrbitRunning = shouldRun
-        if shouldRun {
-            var resetTx = Transaction(animation: nil)
-            resetTx.disablesAnimations = true
-            withTransaction(resetTx) {
-                orbitAngle = 0
-                breatheScale = 1.0
-            }
-            withAnimation(.linear(duration: 8.5).repeatForever(autoreverses: false)) {
-                orbitAngle = 360
-            }
-            withAnimation(.easeInOut(duration: 1.5).repeatForever(autoreverses: true)) {
-                breatheScale = 1.06
-            }
-        } else {
-            var stopTx = Transaction(animation: nil)
-            stopTx.disablesAnimations = true
-            withTransaction(stopTx) {
-                orbitAngle = 0
-                breatheScale = 1.0
-            }
-        }
     }
 }
 
@@ -1997,7 +1827,8 @@ private struct UnifiedTopBarView: View {
             isGuideActive: guideController.isActive,
             guideProgressLabel: guideController.stepProgressLabel,
             liveStatusTarget: appState.liveStatusTarget,
-            errorLabel: appState.errorPillLabel
+            errorLabel: appState.errorPillLabel,
+            isHoldingForVoice: appState.isHoldingForVoice
         )
     }
 
@@ -2100,6 +1931,11 @@ private struct UnifiedTopBarView: View {
         guard barState.isNotchDocked else { return 0 }
         return barState.notchHeight + barState.topBleed
     }
+
+    fileprivate static let markSize: CGFloat = 30
+
+    /// The mark keeps the same gap to the bar's end as above and below it.
+    private var markInset: CGFloat { (targetRowHeight - Self.markSize) / 2 }
 
     private var targetRowHeight: CGFloat {
         if barState.isTyping { return 48 }
@@ -2292,12 +2128,11 @@ private struct UnifiedTopBarView: View {
             .onEnded { _ in StatusPillController.shared.pointerEnded(onClick: onClick) }
     }
 
-    /// The compact resting pill shows only a small mic.
+    /// The compact resting pill shows only a small, still mark.
     private var compactRestingGlyph: some View {
         let micAvailable = appState.isWakeListeningEnabled && !appState.isListeningPausedForLock
-        return Image(systemName: micAvailable ? "mic.fill" : "mic.slash.fill")
-            .font(.system(size: 9.5, weight: .semibold))
-            .foregroundStyle(Color.white.opacity(0.5))
+        return BensonMark(size: 18, palette: micAvailable ? .blue : .gray, strength: 0.92)
+            .accessibilityElement()
             .accessibilityLabel("Ask Benson")
             .accessibilityHint(barState.hotkeySpokenName.map { "Opens inline typing. Shortcut: \($0)." } ?? "Opens inline typing")
             .accessibilityAddTraits(.isButton)
@@ -2337,12 +2172,22 @@ private struct UnifiedTopBarView: View {
                     StatusPillController.shared.handleVoiceIndicatorTap(isOpenMic: isOpenMic)
                 }
             )
+            .padding(.trailing, 1)
 
             HStack(spacing: 6) {
-                Text("Ask Benson…")
-                    .font(.system(size: 12.5, weight: .medium))
-                    .foregroundStyle(Color.white.opacity(isHoveringReady ? 0.88 : 0.58))
-                    .lineLimit(1)
+                if isOpenMic {
+                    LiveCaptionInlineView(
+                        // Follow-ups need the wake word while something plays.
+                        fallbackText: appState.isOpenMicHeldForMedia ? "Say \(appState.wakeWord.capitalized) first" : "Ask Benson…",
+                        fallbackColor: Color.white.opacity(isHoveringReady ? 0.88 : 0.58),
+                        fallbackWeight: .medium
+                    )
+                } else {
+                    Text("Ask Benson…")
+                        .font(.system(size: 12.5, weight: .medium))
+                        .foregroundStyle(Color.white.opacity(isHoveringReady ? 0.88 : 0.58))
+                        .lineLimit(1)
+                }
 
                 Spacer(minLength: 6)
 
@@ -2369,7 +2214,7 @@ private struct UnifiedTopBarView: View {
             .accessibilityAddTraits(.isButton)
             .accessibilityAction { StatusPillController.shared.showCommandBar() }
         }
-        .padding(.leading, 6)
+        .padding(.leading, markInset)
         .padding(.trailing, 10)
         .frame(width: readyBarWidth)
         .onHover { isHoveringReady = $0 }
@@ -2438,22 +2283,29 @@ private struct UnifiedTopBarView: View {
         .onTapGesture { isFieldFocused = true }
     }
 
-    // MARK: - Mode 3: Working Row (Inline Orb + Status Verb + Stop/Resume/Dismiss)
+    // MARK: - Mode 3: Working Row (Mark + Status Verb + Stop/Resume/Dismiss)
 
     private var workingRow: some View {
         let isRecActive = appState.isScreenRecording || (appState.screenRecordingCountdown ?? 0) > 0
         let canSteer = (appState.phase == .thinking || appState.phase == .acting)
         let reduceMotion = NSWorkspace.shared.accessibilityDisplayShouldReduceMotion
         let rowWidth: CGFloat = appState.pausedByUserTakeover ? 344 : readyBarWidth
+        let look = BensonMark.look(
+            phase: appState.phase,
+            isRecording: isRecActive,
+            isError: isErrorState,
+            isPaused: appState.pausedByUserTakeover
+        )
 
         return HStack(spacing: 8) {
-            VoiceReactiveOrbView(
-                phase: appState.phase,
-                isRecording: isRecActive,
-                isActive: barState.isVisible && displayMode == .working,
-                isError: isErrorState,
-                isPaused: appState.pausedByUserTakeover
+            BensonMark(
+                size: Self.markSize,
+                palette: look.palette,
+                motion: barState.isVisible && displayMode == .working ? look.motion : .still,
+                strength: look.palette == .amber && look.motion == .still ? 0.75 : 1
             )
+            .padding(.trailing, 1)
+            .accessibilityHidden(true)
 
             HStack(spacing: 6) {
                 if isRecActive {
@@ -2462,14 +2314,23 @@ private struct UnifiedTopBarView: View {
                         .frame(width: 7, height: 7)
                 }
 
-                Text(statusTitle)
-                    .font(.system(size: 12.5, weight: .semibold))
-                    .foregroundStyle(isErrorState ? Color(red: 1.0, green: 0.72, blue: 0.72) : Color.white)
-                    .lineLimit(1)
-                    .truncationMode(.tail)
+                if (appState.phase == .listening || appState.isHoldingForVoice) && !isRecActive && !isErrorState {
+                    LiveCaptionInlineView(
+                        fallbackText: statusTitle,
+                        fallbackColor: Color.white,
+                        fallbackWeight: .semibold
+                    )
                     .fixedSize(horizontal: false, vertical: true)
-                    .contentTransition(.numericText())
-                    .animation(reduceMotion ? nil : .snappy(duration: 0.2), value: statusTitle)
+                } else {
+                    Text(statusTitle)
+                        .font(.system(size: 12.5, weight: .semibold))
+                        .foregroundStyle(isErrorState ? Color(red: 1.0, green: 0.72, blue: 0.72) : Color.white)
+                        .lineLimit(1)
+                        .truncationMode(.tail)
+                        .fixedSize(horizontal: false, vertical: true)
+                        .contentTransition(.numericText())
+                        .animation(reduceMotion ? nil : .snappy(duration: 0.2), value: statusTitle)
+                }
 
                 Spacer(minLength: 4)
             }
@@ -2532,7 +2393,7 @@ private struct UnifiedTopBarView: View {
                 .help(isRecActive ? "Stop screen recording" : "Stop Benson immediately")
             }
         }
-        .padding(.leading, 7)
+        .padding(.leading, markInset)
         .padding(.trailing, 5.5)
         .frame(width: rowWidth)
         .contextMenu { moveToTopCenterMenuItem }
@@ -2658,55 +2519,30 @@ private struct UnifiedTopBarView: View {
         .accessibilityLabel("Background browser tab\(title.isEmpty ? "" : ": \(title)"). Focus it")
     }
 
-    private func cleanConfirmTitle(_ pending: PendingConfirmation) -> String {
-        let summary = pending.summary.trimmingCharacters(in: .whitespacesAndNewlines)
-        let preview = pending.commandPreview.trimmingCharacters(in: .whitespacesAndNewlines)
-        if !preview.isEmpty && summary.lowercased().hasPrefix("run shell:") {
-            return "Run shell command"
-        }
-        return summary
-    }
-
     private func confirmPill(_ pending: PendingConfirmation) -> some View {
-        VStack(alignment: .leading, spacing: 11) {
-            confirmHeader(pending)
-
-            commandPreviewBox(pending)
-
-            confirmActionButtons(pending)
-
-            Text(appState.requireVoiceConfirmation
-                 ? "⌃⌥↩ confirm · ⌃⌥⎋ cancel · or say \"confirm\" or \"cancel\""
-                 : "⌃⌥↩ confirm · ⌃⌥⎋ cancel")
-                .font(.system(size: 10.5, weight: .medium))
-                .foregroundStyle(Color.white.opacity(0.46))
-                .frame(maxWidth: .infinity, alignment: .center)
-                .padding(.top, 1)
-                .accessibilityLabel(appState.requireVoiceConfirmation
-                    ? "Press Control Option Return to confirm, Control Option Escape to cancel, or say confirm or cancel"
-                    : "Press Control Option Return to confirm, or Control Option Escape to cancel")
-        }
-        .padding(.horizontal, 16)
-        .padding(.vertical, 14)
-        .frame(width: 336)
-        .background {
-            RoundedRectangle(cornerRadius: 18, style: .continuous)
-                .fill(Color.black)
-                .overlay(
-                    RoundedRectangle(cornerRadius: 18, style: .continuous)
-                        .strokeBorder(Color.white.opacity(0.12), lineWidth: 0.8)
-                )
-        }
-        .clipShape(RoundedRectangle(cornerRadius: 18, style: .continuous))
+        let copy = ConfirmCopy(summary: pending.summary, reason: pending.reason, preview: pending.commandPreview)
+        return ConfirmCard(
+            copy: copy,
+            isReady: confirmReady,
+            canSay: appState.requireVoiceConfirmation,
+            onDeny: { SafetyGate.shared.resolveConfirmation(approved: false) },
+            onAllow: { approveConfirmation(always: false) },
+            onAlwaysAllow: pending.canAlwaysAllow ? { approveConfirmation(always: true) } : nil
+        )
         .accessibilityElement(children: .contain)
         .accessibilityAddTraits(.isModal)
-        .accessibilityLabel("Confirmation required. \(pending.summary)")
+        .accessibilityLabel("Confirmation required. \(copy.title)")
         .onAppear {
-            Self.postVoiceOverAnnouncement("Benson needs confirmation: \(pending.summary)")
+            Self.postVoiceOverAnnouncement("Benson needs confirmation: \(copy.title)")
         }
-        .onChange(of: pending.summary) { _, newValue in
-            Self.postVoiceOverAnnouncement("Benson needs confirmation: \(newValue)")
+        .onChange(of: copy) { _, newValue in
+            Self.postVoiceOverAnnouncement("Benson needs confirmation: \(newValue.title)")
         }
+    }
+
+    private func approveConfirmation(always: Bool) {
+        guard confirmReady && isConfirmationCooldownElapsed() else { return }
+        SafetyGate.shared.resolveConfirmation(approved: true, always: always)
     }
 
     private static func postVoiceOverAnnouncement(_ message: String) {
@@ -2719,159 +2555,5 @@ private struct UnifiedTopBarView: View {
                 .priority: NSNumber(value: NSAccessibilityPriorityLevel.high.rawValue)
             ]
         )
-    }
-
-    @ViewBuilder
-    private func confirmHeader(_ pending: PendingConfirmation) -> some View {
-        HStack(alignment: .top, spacing: 9) {
-            Circle()
-                .fill(Color(red: 1.0, green: 0.74, blue: 0.30))
-                .frame(width: 8, height: 8)
-                .padding(.top, 5)
-
-            VStack(alignment: .leading, spacing: 3) {
-                Text(cleanConfirmTitle(pending))
-                    .font(.system(size: 13.5, weight: .semibold))
-                    .foregroundStyle(Color.white)
-                    .lineLimit(2)
-                    .fixedSize(horizontal: false, vertical: true)
-
-                if !pending.reason.isEmpty {
-                    Text(pending.reason)
-                        .font(.system(size: 11.5, weight: .regular))
-                        .foregroundStyle(Color.white.opacity(0.58))
-                        .lineLimit(2)
-                        .fixedSize(horizontal: false, vertical: true)
-                }
-            }
-            Spacer(minLength: 0)
-        }
-    }
-
-    @ViewBuilder
-    private func commandPreviewBox(_ pending: PendingConfirmation) -> some View {
-        if !pending.commandPreview.isEmpty {
-            Text(pending.commandPreview)
-                .font(.system(size: 10.5, weight: .medium, design: .monospaced))
-                .foregroundStyle(Color.white.opacity(0.86))
-                .lineLimit(StatusPillController.confirmPreviewLines(pending.commandPreview))
-                .truncationMode(.tail)
-                .accessibilityLabel("Command to run: \(pending.commandPreview)")
-                .padding(.horizontal, 9)
-                .padding(.vertical, 6)
-                .frame(maxWidth: .infinity, alignment: .leading)
-                .background(
-                    RoundedRectangle(cornerRadius: 8, style: .continuous)
-                        .fill(Color.white.opacity(0.06))
-                        .overlay(
-                            RoundedRectangle(cornerRadius: 8, style: .continuous)
-                                .strokeBorder(Color.white.opacity(0.09), lineWidth: 0.7)
-                        )
-                )
-        }
-    }
-
-    @ViewBuilder
-    private func confirmActionButtons(_ pending: PendingConfirmation) -> some View {
-        HStack(spacing: 6) {
-            Button {
-                SafetyGate.shared.resolveConfirmation(approved: false)
-            } label: {
-                Text("Cancel")
-                    .font(.system(size: 11.5, weight: .medium))
-                    .foregroundStyle(Color.white.opacity(0.78))
-                    .padding(.horizontal, 11)
-                    .padding(.vertical, 5.5)
-                    .background(Color.white.opacity(0.09), in: Capsule())
-            }
-            .buttonStyle(.plain)
-            .accessibilityLabel("Cancel and do not run")
-
-            Spacer(minLength: 4)
-
-            if pending.allowSessionRemember {
-                Button {
-                    guard confirmReady && isConfirmationCooldownElapsed() else { return }
-                    SafetyGate.shared.resolveConfirmation(approved: true, allowSession: true)
-                } label: {
-                    Text("This session")
-                        .font(.system(size: 11.5, weight: .medium))
-                        .foregroundStyle(Color.white.opacity(0.90))
-                        .padding(.horizontal, 11)
-                        .padding(.vertical, 5.5)
-                        .background(
-                            Capsule()
-                                .fill(Color.white.opacity(0.08))
-                                .overlay(
-                                    Capsule()
-                                        .strokeBorder(Color.white.opacity(0.14), lineWidth: 0.7)
-                                )
-                        )
-                }
-                .buttonStyle(.plain)
-                .opacity(confirmReady ? 1.0 : 0.70)
-                .animation(.easeOut(duration: 0.12), value: confirmReady)
-                .help("Allow this action for the rest of the session")
-                .accessibilityLabel("Approve for the rest of this session")
-            }
-
-            Button {
-                guard confirmReady && isConfirmationCooldownElapsed() else { return }
-                SafetyGate.shared.resolveConfirmation(approved: true)
-            } label: {
-                HStack(spacing: 4) {
-                    Image(systemName: "checkmark")
-                        .font(.system(size: 10, weight: .bold))
-                    Text("Confirm")
-                        .font(.system(size: 11.5, weight: .semibold))
-                }
-                .foregroundStyle(Color(red: 0.06, green: 0.07, blue: 0.09))
-                .padding(.horizontal, 13)
-                .padding(.vertical, 5.5)
-                .background(Color.white, in: Capsule())
-            }
-            .buttonStyle(.plain)
-            .opacity(confirmReady ? 1.0 : 0.70)
-            .animation(.easeOut(duration: 0.12), value: confirmReady)
-            .accessibilityLabel("Confirm and run now")
-        }
-    }
-}
-
-private struct OrbPointerEmblem: View {
-    let isListening: Bool
-    var level: CGFloat = 0
-
-    var body: some View {
-        if isListening {
-            HStack(spacing: 1.4) {
-                ForEach(0..<3, id: \.self) { idx in
-                    let weight: CGFloat = (idx == 1) ? 1.0 : 0.65
-                    let baseH: CGFloat = (idx == 1) ? 4.2 : 2.8
-                    let h = min(8.8, baseH + level * 5.8 * weight)
-                    Capsule()
-                        .fill(Color(red: 0.08, green: 0.14, blue: 0.24))
-                        .frame(width: 1.7, height: h)
-                }
-            }
-            .animation(
-                NSWorkspace.shared.accessibilityDisplayShouldReduceMotion ? nil : .easeOut(duration: 0.08),
-                value: level
-            )
-        } else {
-            // Sleek tilted pointer triangle inside the luminous blue orb
-            GeometryReader { geo in
-                let sx = geo.size.width / 15.0
-                let sy = geo.size.height / 15.0
-                Path { p in
-                    p.move(to: CGPoint(x: 2.5 * sx, y: 1.8 * sy))
-                    p.addLine(to: CGPoint(x: 13.4 * sx, y: 6.4 * sy))
-                    p.addLine(to: CGPoint(x: 8.6 * sx, y: 8.5 * sy))
-                    p.addLine(to: CGPoint(x: 6.2 * sx, y: 13.4 * sy))
-                    p.closeSubpath()
-                }
-                .fill(Color(red: 0.08, green: 0.16, blue: 0.28))
-            }
-        }
     }
 }

@@ -28,6 +28,8 @@ public enum KeychainStore {
         case openRouter = "openrouter_api_key"
         case jev = "jev_api_key"
         case geminiDecision = "gemini_decision_api_key"
+        /// Saved by earlier versions; no longer shown in Settings. Only cloud transcription uses it, when no
+        /// OpenRouter or OpenAI key is saved.
         case groq = "groq_api_key"
         case hermes = "hermes_api_key"
     }

@@ -832,7 +832,7 @@ public final class AnthropicClient: JarvisLLMClient, @unchecked Sendable {
             ? ["type": "auto", "disable_parallel_tool_use": true]
             : ["type": "tool", "name": "execute_batch", "disable_parallel_tool_use": true]
 
-        return [
+        var body: [String: Any] = [
             "model": payload.modelID,
             "max_tokens": maxTokens,
             "output_config": [
@@ -849,6 +849,13 @@ public final class AnthropicClient: JarvisLLMClient, @unchecked Sendable {
             "tool_choice": toolChoice,
             "messages": apiMessages
         ]
+        // OpenRouter's Messages route takes the same `provider` object as Chat Completions.
+        if let provider = payload.openRouterRouting.providerObject(
+            endpointURL: Self.resolvedEndpointURL(from: payload.customBaseURL)
+        ) {
+            body["provider"] = provider
+        }
+        return body
     }
 
     /// Anthropic requires strictly alternating user/assistant messages starting with `user`.

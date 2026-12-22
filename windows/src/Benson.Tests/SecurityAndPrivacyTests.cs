@@ -152,17 +152,33 @@ public sealed class SecurityAndPrivacyTests
         Assert.That(SafetyGate.EvaluateRisk(new ActionStep { Op = "click", X = 10, Y = 10, Label = "Delete" }), Is.Not.Null);
     }
 
+    /// <summary>An answer is for this one time: the same action asks again the next time.</summary>
     [Test]
-    public void SafetyGate_SessionAllowlistSkipsNonHardBlockedOnly()
+    public async Task SafetyGate_AsksAgainForTheSameAction()
     {
         var gate = new SafetyGate();
-        var soft = new SafetyRisk("r", "s", "p", HardBlocked: false);
-        var hard = new SafetyRisk("rh", "sh", "ph", HardBlocked: true);
-        gate.AllowForSession(soft);
-        gate.AllowForSession(hard);
-        Assert.That(gate.IsAllowedForSession(soft), Is.True);
-        Assert.That(gate.IsAllowedForSession(hard), Is.False);
-        gate.ClearSessionAllowlist();
-        Assert.That(gate.IsAllowedForSession(soft), Is.False);
+        var risk = SafetyGate.EvaluateRisk(new ActionStep { Op = "click", X = 10, Y = 10, Label = "Delete" })!;
+        int asked = 0;
+        for (int i = 1; i <= 3; i++)
+        {
+            bool allow = i != 2;
+            bool answer = await gate.RequestVerbalConfirmationAsync(
+                risk,
+                requireVoiceConfirmation: true,
+                setPending: p =>
+                {
+                    if (p is null) return;
+                    asked++;
+                    _ = Task.Run(() => gate.ResolveConfirmation(allow));
+                },
+                setPhase: _ => { },
+                resetSttForConfirmation: () => { },
+                playConfirmCue: () => { },
+                speakPrompt: _ => { },
+                stopTts: () => { },
+                log: _ => { });
+            Assert.That(answer, Is.EqualTo(allow));
+            Assert.That(asked, Is.EqualTo(i));
+        }
     }
 }

@@ -37,3 +37,7 @@ Resources/Darian/
 .dotnet/
 .nuget/
 Library/
+
+# Speech recognition evaluation data and your own recordings (never committed)
+TestData/
+__pycache__/

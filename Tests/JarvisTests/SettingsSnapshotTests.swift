@@ -36,6 +36,7 @@ final class SettingsSnapshotTests: XCTestCase {
         let lastTurnTimingSummary: String
         let customBaseURL: String
         let customModelID: String
+        let excludedPrivacyApps: String
     }
 
     func testRenderSettingsSnapshots() throws {
@@ -71,7 +72,8 @@ final class SettingsSnapshotTests: XCTestCase {
             voiceReplyChoice: state.voiceReplyChoice,
             lastTurnTimingSummary: state.lastTurnTimingSummary,
             customBaseURL: state.customBaseURL,
-            customModelID: state.customModelID
+            customModelID: state.customModelID,
+            excludedPrivacyApps: state.excludedPrivacyApps
         )
         SettingsActions.isRenderingSnapshot = true
         defer {
@@ -91,7 +93,7 @@ final class SettingsSnapshotTests: XCTestCase {
             for page in SettingsPage.allCases {
                 try renderSettings(page: page, advanced: false, appearance: appearance,
                                    to: folder.appendingPathComponent("settings-\(page.rawValue)-\(mode).png"))
-                if [.general, .voice, .modelAndKeys, .privacy].contains(page) {
+                if [.general, .voice, .modelAndKeys, .privacy, .localModels].contains(page) {
                     try renderSettings(page: page, advanced: true, appearance: appearance,
                                        to: folder.appendingPathComponent("settings-\(page.rawValue)-advanced-\(mode).png"))
                 }
@@ -99,8 +101,17 @@ final class SettingsSnapshotTests: XCTestCase {
             AppState.shared.providerChoice = .custom
             AppState.shared.customBaseURL = "http://localhost:11434/v1"
             AppState.shared.customModelID = "qwen3.5:9b"
-            try renderSettings(page: .modelAndKeys, advanced: false, appearance: appearance,
+            try renderSettings(page: .modelAndKeys, advanced: true, appearance: appearance,
                                to: folder.appendingPathComponent("settings-modelAndKeys-custom-endpoint-\(mode).png"))
+            AppState.shared.providerChoice = .openAI
+            try renderSettings(page: .modelAndKeys, advanced: true, appearance: appearance,
+                               to: folder.appendingPathComponent("settings-modelAndKeys-openai-advanced-\(mode).png"))
+            AppState.shared.providerChoice = .openRouter
+            let hadRouterKey = AppState.shared.hasOpenRouterKey
+            AppState.shared.hasOpenRouterKey = false
+            try renderSettings(page: .modelAndKeys, advanced: false, appearance: appearance,
+                               to: folder.appendingPathComponent("settings-modelAndKeys-openrouter-sign-in-\(mode).png"))
+            AppState.shared.hasOpenRouterKey = hadRouterKey
             AppState.shared.providerChoice = .anthropic
 
             applySetupNeeded()
@@ -132,6 +143,12 @@ final class SettingsSnapshotTests: XCTestCase {
             hosting.sizingOptions = []
             try render(hosting, size: NSSize(width: 460, height: 536), appearance: appearance,
                        to: folder.appendingPathComponent("update-question-setup-\(mode).png"))
+            let done = NSHostingView(rootView: OnboardingRootView(
+                appState: AppState.shared, initialStep: 0, openingStep: OnboardingStep.done, asksAboutUpdates: false, onClose: {}
+            ))
+            done.sizingOptions = []
+            try render(done, size: NSSize(width: 460, height: 536), appearance: appearance,
+                       to: folder.appendingPathComponent("setup-done-\(mode).png"))
             try render(UpdateQuestionWindowController.contentView { _ in }, size: UpdateQuestionWindowController.size, appearance: appearance,
                        to: folder.appendingPathComponent("update-question-panel-\(mode).png"))
         }
@@ -151,6 +168,7 @@ final class SettingsSnapshotTests: XCTestCase {
     private func applyCommon() {
         let state = AppState.shared
         state.providerChoice = .anthropic
+        state.excludedPrivacyApps = "1Password, Passwords, Keychain Access, Bitwarden, Signal, mybank.com"
         state.wakeWord = "hey benson"
         state.voiceReplyChoice = .system
         state.isParakeetInstalled = true
@@ -218,6 +236,7 @@ final class SettingsSnapshotTests: XCTestCase {
         state.lastTurnTimingSummary = saved.lastTurnTimingSummary
         state.customBaseURL = saved.customBaseURL
         state.customModelID = saved.customModelID
+        state.excludedPrivacyApps = saved.excludedPrivacyApps
     }
 
     // MARK: - Rendering

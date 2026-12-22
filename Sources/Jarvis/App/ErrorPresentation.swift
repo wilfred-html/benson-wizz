@@ -78,8 +78,24 @@ public enum ErrorPresenter {
         return code
     }
 
+    /// OpenRouter found no provider that fits the routing settings: say which ones to turn off.
+    static func noMatchingProvider(message: String) -> FriendlyError {
+        FriendlyError(
+            kind: .modelUnavailable,
+            message: message,
+            pillLabel: "No provider",
+            actionLabel: "Open Settings",
+            action: .openSettings
+        )
+    }
+
     /// Returns a friendly rewrite for replies that are raw failures, or nil for ordinary replies.
-    public static func present(rawReply: String, provider: LLMProviderChoice) -> FriendlyError? {
+    /// `openRouterRouting` is the OpenRouter routing in effect, named in the message when no provider fits it.
+    public static func present(
+        rawReply: String,
+        provider: LLMProviderChoice,
+        openRouterRouting: OpenRouterRouting = .off
+    ) -> FriendlyError? {
         let trimmed = rawReply.trimmingCharacters(in: .whitespacesAndNewlines)
         let low = trimmed.lowercased()
         let name = providerName(provider)
@@ -96,6 +112,10 @@ public enum ErrorPresenter {
 
         guard low.hasPrefix("api error:") || low.hasPrefix("llm error:") else { return nil }
         let status = httpStatus(in: trimmed)
+        // Before the 503 "overloaded" and 404 "model" cases, which share these statuses.
+        if (status == 404 || status == 503), OpenRouterRouting.isNoMatchingProviderError(trimmed) {
+            return noMatchingProvider(message: OpenRouterRouting.noMatchingProviderMessage(routing: openRouterRouting))
+        }
 
         let creditCues = [
             "credit balance", "insufficient_quota", "insufficient quota", "billing", "payment required",
@@ -288,6 +308,10 @@ public enum ErrorPresenter {
                 pillLabel: "Model error",
                 actionLabel: "Open Settings",
                 action: .openSettings
+            )
+        case .noMatchingProvider:
+            return noMatchingProvider(
+                message: message(fallback: OpenRouterRouting.noMatchingProviderMessage(routing: .off))
             )
         case .requestTooLarge:
             return FriendlyError(

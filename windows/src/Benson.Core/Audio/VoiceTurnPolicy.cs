@@ -1,6 +1,7 @@
 using System.Diagnostics;
 using System.Text;
 using System.Text.Json.Serialization;
+using System.Text.RegularExpressions;
 using Benson.Core.Abstractions;
 
 namespace Benson.Core.Audio;
@@ -519,6 +520,29 @@ public static class VoiceTurnPolicy
 
         return delta;
     }
+
+    /// <summary>
+    /// A spoken answer to the confirmation card: true to allow, false to deny, null when it is neither. A "not"
+    /// anywhere makes it a no ("don't allow that"): asking again is better than doing something unwanted.
+    /// </summary>
+    public static bool? ConfirmationAnswer(string? raw, VoiceLexicon.Resolved lexicon)
+    {
+        var low = (raw ?? string.Empty).ToLowerInvariant().Replace('\u2019', '\'');
+        if (SaysNot(low) || MatchesAnyPhrase(low, lexicon.DenyWords)) return false;
+        return MatchesAnyPhrase(low, lexicon.ConfirmWords) ? true : null;
+    }
+
+    /// <summary>"Not", "never", or a verb with "not" in it. Speech recognition may leave out the apostrophe ("cant").</summary>
+    private static bool SaysNot(string low) =>
+        Regex.Matches(low, @"[\p{L}']+").Select(m => m.Value)
+            .Any(w => w is "not" or "never" or "cannot" ||
+                      w.EndsWith("n't", StringComparison.Ordinal) ||
+                      (w.EndsWith("nt", StringComparison.Ordinal) && VerbsJoinedToNot.Contains(w[..^2])));
+
+    private static readonly HashSet<string> VerbsJoinedToNot = new(StringComparer.Ordinal)
+    {
+        "do", "does", "did", "ca", "could", "wo", "would", "should", "must", "is", "are", "was", "were", "has", "have", "had"
+    };
 
     public static bool MatchesAnyPhrase(string? raw, IReadOnlySet<string> phrases)
     {
@@ -1163,6 +1187,44 @@ public static class OpenMicAddressee
         return result;
     }
 
+    /// <summary>Talk about Benson in the third person, as when telling someone else how a command went.</summary>
+    private static readonly string[] NarrationCues =
+    {
+        "it said", "it says", "it did", "it didn't", "it didnt", "it doesn't", "it doesnt", "it knew", "it thought",
+        "it asked", "it tried", "it kept", "it told me", "it gave me", "it showed", "it opened", "it clicked",
+        "it typed", "it started", "it just", "it was like", "it got", "it seemed", "it seems", "it understood",
+        "it misunderstood", "it heard", "it went", "don't think it", "dont think it", "benson said", "benson did",
+        "benson didn't", "jarvis said", "jarvis did",
+    };
+
+    private static readonly HashSet<string> ClauseLeadIns = new(StringComparer.Ordinal)
+    {
+        "so", "and", "then", "now", "please", "just", "okay", "ok", "but",
+    };
+
+    /// <summary>
+    /// True for an account of what Benson did, told to someone else ("it did, but at first it said ... I don't
+    /// think it knew"): two or more such cues, or one in a long sentence. Not when it starts by naming Benson,
+    /// and not when a later clause asks for something ("it did that again, so open the second one").
+    /// </summary>
+    internal static bool NarratesAssistant(string raw, List<string> tokens)
+    {
+        if (tokens.Count == 0 || tokens[0] is "benson" or "jarvis") return false;
+        var padded = " " + string.Join(' ', tokens) + " ";
+        int hits = NarrationCues.Count(cue => padded.Contains(" " + cue + " ", StringComparison.Ordinal));
+        if (!(hits >= 2 || (hits >= 1 && tokens.Count >= 12))) return false;
+        var clauses = raw.ToLowerInvariant().Split(new[] { ',', '.', ';', '!', '?' }, StringSplitOptions.RemoveEmptyEntries);
+        foreach (var clause in clauses.Skip(1))
+        {
+            var ws = Words(clause).SkipWhile(ClauseLeadIns.Contains).ToList();
+            if (ws.Count == 0) continue;
+            if (CommandVerbs.Contains(ws[0])) return false;
+            var joined = string.Join(' ', ws) + " ";
+            if (RequestLeads.Any(lead => joined.StartsWith(lead + " ", StringComparison.Ordinal))) return false;
+        }
+        return true;
+    }
+
     public static Verdict Assess(string raw, VoiceLexicon.Resolved? lexicon = null)
     {
         var lex = lexicon ?? VoiceLexicon.Active;
@@ -1278,6 +1340,7 @@ public static class OpenMicAddressee
             return Verdict.SideChatter;
         }
 
+        if (NarratesAssistant(raw, tokens)) return Verdict.SideChatter;
         return Verdict.Unclear;
     }
 
@@ -1437,9 +1500,12 @@ public static class VoiceIntentClassifier
         switch (context)
         {
             case Context.Confirming:
-                if (VoiceTurnPolicy.MatchesAnyPhrase(low, lex.DenyWords)) return new Result(Intent.Deny);
-                if (VoiceTurnPolicy.MatchesAnyPhrase(low, lex.ConfirmWords)) return new Result(Intent.Confirm);
-                return new Result(Intent.None);
+                return VoiceTurnPolicy.ConfirmationAnswer(low, lex) switch
+                {
+                    true => new Result(Intent.Confirm),
+                    false => new Result(Intent.Deny),
+                    null => new Result(Intent.None)
+                };
 
             case Context.Dormant:
             {

@@ -7,6 +7,8 @@ public enum WaitPolicy {
     public static let minTimeoutMs = 200
     public static let maxTimeoutMs = 15000
     public static let pollIntervalMs = 200
+    /// Smart waiting: shortest pause between two looks, even when the screen keeps changing.
+    public static let minSmartPollMs = 40
 
     public static func clampedTimeout(_ requested: Int?, defaultMs: Int) -> Int {
         min(max(requested ?? defaultMs, minTimeoutMs), maxTimeoutMs)

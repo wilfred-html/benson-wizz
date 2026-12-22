@@ -4,12 +4,12 @@ import SwiftUI
 /// Pausing instead of stopping when the user takes the mouse mid-task.
 ///
 /// The task, its steering queue and the session history are kept. Benson stops acting at once, shows
-/// "Paused, you moved the mouse" with a Resume button, and carries on from a fresh look at the screen when the
+/// "Paused" with a Resume button, and carries on from a fresh look at the screen when the
 /// user clicks Resume, says or types "continue", or gives a new instruction. Esc twice and the abort hotkey
 /// remain hard stops.
 public enum PausePolicy {
-    /// Shown in the status pill while paused (it is in the pill's fixed vocabulary).
-    public static let pausedStatusLabel = "Paused, you moved the mouse"
+    /// Shown in the bar while paused (it is in the bar's fixed vocabulary). Short, so it fits beside Resume.
+    public static let pausedStatusLabel = "Paused"
 
     /// A paused task that nobody resumes is ended quietly after this long.
     public static let expirySeconds: TimeInterval = 300

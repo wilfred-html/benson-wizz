@@ -48,7 +48,7 @@ public sealed class UpdateQuestionWindow : Wpf.Window
         {
             state.UpdatesAutomatically = yes;
             Close();
-        }, orbMargin: 16));
+        }, markMargin: 16));
 
         var shell = WpfHelpers.MakeRoundedBorder(
             child: stack,

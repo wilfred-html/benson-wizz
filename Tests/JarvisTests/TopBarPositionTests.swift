@@ -88,11 +88,9 @@ final class TopBarPositionTests: XCTestCase {
         let data = try JSONEncoder().encode(positions)
         XCTAssertEqual(try JSONDecoder().decode(TopBarPositions.self, from: data), positions)
 
-        XCTAssertEqual(positions.summary(forDisplay: "laptop"), "Moved on 2 displays")
         var one = TopBarPositions.standard
         one.setSpot(.topLeft, forDisplay: "laptop")
-        XCTAssertEqual(one.summary(forDisplay: "laptop"), "Top left")
-        XCTAssertEqual(TopBarPositions.standard.summary(forDisplay: "laptop"), "Top center")
+        XCTAssertFalse(one.isTopCenterEverywhere)
         XCTAssertTrue(TopBarPositions.standard.isTopCenterEverywhere)
     }
 

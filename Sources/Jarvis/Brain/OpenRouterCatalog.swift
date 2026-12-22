@@ -6,6 +6,37 @@ public enum OpenRouterCatalog {
     public static let defaultDeepAnthropicModel = "anthropic/claude-sonnet-5.5"
     public static let appTitle = "Benson"
     public static let appReferer = "https://github.com/kenveroworks/benson"
+    private static let cacheURL = URL.cachesDirectory.appending(path: "Benson/openrouter-models-v1.json")
+    /// DeepSeek V4.1 Flash, 14 December 2026 version. Takes images and calls tools.
+    public static let deepSeekFlashDecModel = "deepseek/deepseek-v4.1-flash-1214"
+
+    /// A one-click model choice in Settings.
+    public struct QuickPick: Identifiable, Equatable, Sendable {
+        public let id: String
+        public let title: String
+        /// Ask OpenRouter for the provider with the lowest time to first token (`sort: "latency"`).
+        public let prefersFastestProvider: Bool
+        /// Open weights with no-retention endpoints that call tools (checked December 2026). Used for routing
+        /// only until OpenRouter's live lists have loaded.
+        public let isOpenWeightWithZeroRetention: Bool
+
+        public init(id: String, title: String, prefersFastestProvider: Bool = false, isOpenWeightWithZeroRetention: Bool = false) {
+            self.id = id
+            self.title = title
+            self.prefersFastestProvider = prefersFastestProvider
+            self.isOpenWeightWithZeroRetention = isOpenWeightWithZeroRetention
+        }
+    }
+
+    public static let quickPicks: [QuickPick] = [
+        QuickPick(id: defaultModel, title: "Claude Haiku 5.5"),
+        QuickPick(
+            id: deepSeekFlashDecModel,
+            title: "DeepSeek V4.1 Flash (Dec)",
+            prefersFastestProvider: true,
+            isOpenWeightWithZeroRetention: true
+        )
+    ]
 
     public static func usesAnthropicMessagesAPI(modelID: String) -> Bool {
         modelID.trimmingCharacters(in: .whitespacesAndNewlines).lowercased().hasPrefix("anthropic/")
@@ -21,7 +52,7 @@ public enum OpenRouterCatalog {
         return trimmed
     }
 
-    public struct Pricing: Equatable, Sendable {
+    public struct Pricing: Equatable, Sendable, Codable {
         public let promptPerToken: Double?
         public let completionPerToken: Double?
 
@@ -76,7 +107,7 @@ public enum OpenRouterCatalog {
         }
     }
 
-    public struct Model: Identifiable, Equatable, Sendable {
+    public struct Model: Identifiable, Equatable, Sendable, Codable {
         public let id: String
         public let name: String
         public let pricing: Pricing?
@@ -176,6 +207,29 @@ public enum OpenRouterCatalog {
         try catalog(from: data).chatModels
     }
 
+    /// The last list that loaded, so the picker still works offline. Empty when there is none or it can't be trusted.
+    @concurrent
+    static func cachedModels(at url: URL = cacheURL) async -> [Model] {
+        guard let data = try? Data(contentsOf: url),
+              let catalog = try? JSONDecoder().decode([Model].self, from: data),
+              catalog.allSatisfy({ !$0.id.isEmpty && !$0.id.hasSuffix(":batch") }),
+              Set(catalog.map(\.id)).count == catalog.count else { return [] }
+        return catalog
+    }
+
+    /// Saves names, IDs and prices only. A bad response throws and leaves the last good list in place.
+    static func updateCache(from data: Data, at url: URL) throws -> [Model] {
+        let models = try models(from: data)
+        guard !models.isEmpty else { throw URLError(.cannotParseResponse) }
+        do {
+            try FileManager.default.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
+            try JSONEncoder().encode(models).write(to: url, options: .atomic)
+        } catch {
+            // A read-only or full cache directory must not hide a valid live catalog.
+        }
+        return models
+    }
+
     public static func fetchCatalog() async throws -> Catalog {
         guard let url = URL(string: baseURL + "/models") else { throw URLError(.badURL) }
         var req = URLRequest(url: url)
@@ -185,9 +239,8 @@ public enum OpenRouterCatalog {
         defer { session.finishTasksAndInvalidate() }
         let (data, response) = try await session.data(for: req)
         guard (response as? HTTPURLResponse)?.statusCode == 200 else { throw URLError(.badServerResponse) }
-        let parsed = try catalog(from: data)
-        guard !parsed.chatModels.isEmpty else { throw URLError(.cannotParseResponse) }
-        return parsed
+        try Task.checkCancellation()
+        return Catalog(chatModels: try updateCache(from: data, at: cacheURL))
     }
 
     public static func fetch() async throws -> [Model] {

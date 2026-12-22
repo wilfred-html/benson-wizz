@@ -39,9 +39,14 @@ internal sealed record SettingsHost(
     Func<Task<string>> InstallGnomeShortcuts,
     Func<string> RefusedShortcuts,
     Action PreviewVoice,
-    Action Quit);
+    Action Quit,
+    Func<string?>? PrivacyMaskingWarning = null);
 
-/// <summary>Benson's settings, grouped like the Windows app: Setup, Voice, Shortcuts, Privacy and Safety, About.</summary>
+/// <summary>
+/// Benson's settings, grouped like the Windows app: Setup, Voice, Shortcuts, Privacy &amp; Safety, About. Only the
+/// choices people need are settings; speech recognition, Privacy Shield and the rest just work (see AppState's
+/// automatic behaviour). The few rarely needed switches sit in the collapsed Advanced section of Setup.
+/// </summary>
 internal sealed class SettingsWindow : Window
 {
     private readonly SettingsHost _host;
@@ -49,9 +54,12 @@ internal sealed class SettingsWindow : Window
     private readonly TabControl _tabs = new();
     private TextBlock? _keyStatus;
     private TextBlock? _voicePackStatus;
+    private Button? _voicePackDownload;
+    private Button? _voicePackRemove;
     private TextBlock? _micStatus;
     private TextBlock? _shortcutStatus;
     private TextBlock? _updateLine;
+    private readonly List<(Control Host, TextBlock Line)> _maskingLines = [];
     private bool _disposed;
 
     public SettingsWindow(SettingsHost host)
@@ -84,11 +92,12 @@ internal sealed class SettingsWindow : Window
     public void Rebuild()
     {
         int selected = Math.Max(0, _tabs.SelectedIndex);
+        _maskingLines.Clear();
         _tabs.Items.Clear();
         _tabs.Items.Add(Tab("Setup", BuildSetup()));
         _tabs.Items.Add(Tab("Voice", BuildVoice()));
         _tabs.Items.Add(Tab("Shortcuts", BuildShortcuts()));
-        _tabs.Items.Add(Tab("Privacy", BuildPrivacy()));
+        _tabs.Items.Add(Tab("Privacy & Safety", BuildPrivacy()));
         _tabs.Items.Add(Tab("About", BuildAbout()));
         _tabs.SelectedIndex = Math.Min(selected, _tabs.Items.Count - 1);
         // The tab control is created once and only its pages are rebuilt; re-parenting it would throw.
@@ -164,32 +173,42 @@ internal sealed class SettingsWindow : Window
         }, destructive: true);
         var keyRow = new StackPanel { Orientation = Orientation.Horizontal, Spacing = 6, Children = { keyBox, save, remove } };
 
-        var model = _state.ProviderChoice switch
-        {
-            LLMProviderChoice.OpenAI => TextField(_state.OpenAIFastModel, v => { _state.OpenAIFastModel = v; _state.OpenAIVisionModel = v; }),
-            LLMProviderChoice.OpenRouter => TextField(_state.OpenRouterModelId, v => _state.OpenRouterModelId = v),
-            LLMProviderChoice.Custom => TextField(_state.CustomModelId, v => _state.CustomModelId = v),
-            _ => TextField(_state.AnthropicFastModel, v => _state.AnthropicFastModel = v)
-        };
         var providerSection = UiKit.Section("Model provider",
             UiKit.Row("Provider", providerCombo),
             keyRow,
-            _keyStatus,
-            UiKit.Row("Model", model, "The model ID the provider expects."));
-        if (_state.ProviderChoice == LLMProviderChoice.Custom)
+            _keyStatus);
+        var providerRows = (StackPanel)providerSection.Child!;
+        switch (_state.ProviderChoice)
         {
-            ((StackPanel)providerSection.Child!).Children.Add(UiKit.Row("Base URL", TextField(_state.CustomBaseUrl, v => _state.CustomBaseUrl = v),
-                "An OpenAI-compatible endpoint, for example http://localhost:11434/v1 for Ollama."));
+            case LLMProviderChoice.OpenRouter:
+                providerRows.Children.Add(UiKit.Row("Model", TextField(_state.OpenRouterModelId, v => _state.OpenRouterModelId = v),
+                    "The OpenRouter model ID, for example anthropic/claude-haiku-5.5."));
+                break;
+            case LLMProviderChoice.Custom:
+                providerRows.Children.Add(UiKit.Row("Model", TextField(_state.CustomModelId, v => _state.CustomModelId = v), "The model ID your endpoint expects."));
+                providerRows.Children.Add(UiKit.Row("Base URL", TextField(_state.CustomBaseUrl, v => _state.CustomBaseUrl = v),
+                    "An OpenAI-compatible endpoint, for example http://localhost:11434/v1 for Ollama."));
+                break;
+            default:
+                // Anthropic and OpenAI use the model Benson is tuned for.
+                providerRows.Children.Add(UiKit.Row("Model", UiKit.Text(TunedModelName(_state.ProviderChoice), 12, UiKit.Muted), "The model Benson is tuned for."));
+                break;
         }
         stack.Children.Add(providerSection);
+        stack.Children.Add(MaskingLine(inSection: true));
 
-        var effort = UiKit.Combo(Enum.GetValues<ReasoningEffortLevel>().Select(l => (l, l.DisplayName())), _state.ReasoningEffort, v => _state.ReasoningEffort = v);
+        var effort = UiKit.Combo(CoreEnumExtensions.SettingLevels.Select(l => (l, l.DisplayName())), _state.ReasoningEffort.Folded(), v => _state.ReasoningEffort = v);
+        effort.Name = "EffortCombo";
         stack.Children.Add(UiKit.Section("Behaviour",
-            UiKit.Row("Reasoning effort", effort, "Higher is slower and costs more."),
+            UiKit.Row("Effort", effort, "Fast acts right away. Balanced thinks a little first. Thorough thinks carefully, sends hard steps to the deep model and costs more."),
             UiKit.Row("Show the bar when idle", UiKit.Toggle(_state.AlwaysShowCommandBar, v => _state.AlwaysShowCommandBar = v), "The resting \"Ask Benson\" bar at the top of the screen."),
-            UiKit.Row("Bar position", UiKit.Combo(new[] { ("topLeft", "Left"), ("topCenter", "Center"), ("topRight", "Right") }, _state.StatusPillPlacement, v => _state.StatusPillPlacement = v)),
+            UiKit.Row("Bar position", UiKit.Combo(new[] { ("topLeft", "Left"), ("topCenter", "Center"), ("topRight", "Right") }, _state.StatusPillPlacement, v => _state.StatusPillPlacement = v),
+                "The bar stays where you put it here."),
             UiKit.Row("Launch at login", UiKit.Toggle(_host.LaunchAtLogin(), v => _host.SetLaunchAtLogin(v)), "Adds Benson to your desktop's autostart."),
-            UiKit.Row("Check the screen after each task", UiKit.Combo(new[] { ("off", "Off"), ("local", "On this computer"), ("model", "Ask the model") }, _state.CompletionCheckMode, v => _state.CompletionCheckMode = v))));
+            UiKit.Row("Daily spending limit", UiKit.Combo(DailyLimitChoices(), _state.DailySpendLimitUsd, v => _state.DailySpendLimitUsd = v),
+                $"Benson stops for the day once paid models reach this. A command that passes {SpendingGuard.FormatUsd(SpendingGuard.FirstCommandCheckpointUsd)} asks first.")));
+
+        stack.Children.Add(BuildAdvanced());
 
         if (!_state.HasCompletedOnboarding)
         {
@@ -215,6 +234,54 @@ internal sealed class SettingsWindow : Window
             }, primary: true));
         }
         return stack;
+    }
+
+    private static string TunedModelName(LLMProviderChoice provider) =>
+        provider == LLMProviderChoice.OpenAI ? "GPT-6 Luna" : "Claude Haiku 5.5";
+
+    /// <summary>
+    /// The one Advanced section: the stop shortcut, terminal commands and the browser bridge. Collapsed, and its open
+    /// state is not saved.
+    /// </summary>
+    private Control BuildAdvanced()
+    {
+        var body = new StackPanel
+        {
+            Spacing = 8,
+            Margin = new Thickness(0, 8, 0, 0),
+            Children =
+            {
+                UiKit.Row("Stop shortcut", UiKit.Combo(Enum.GetValues<AbortHotkey>().Select(h => (h, h.DisplayName())), _state.AbortHotkey, v => _state.AbortHotkey = v),
+                    "Esc twice always works on X11."),
+                UiKit.Row("Terminal and script commands", UiKit.Toggle(_state.AllowShellCommands, v => _state.AllowShellCommands = v),
+                    "Lets Benson run short bash commands in a clean environment; risky ones always ask. Its own app and tab shortcuts always work."),
+                UiKit.Row("Use the browser's debugging port", UiKit.Toggle(_state.EnableBrowserCdp, v => _state.EnableBrowserCdp = v),
+                    "Faster tab switching and page reading in Chrome or Chromium started with --remote-debugging-port. Benson finds the port itself. Local only.")
+            }
+        };
+        return new Border
+        {
+            Background = UiKit.CardBg,
+            CornerRadius = new CornerRadius(10),
+            Padding = new Thickness(14, 10),
+            Margin = new Thickness(0, 0, 0, 10),
+            Child = new Expander
+            {
+                Name = "AdvancedSection",
+                Header = UiKit.Text("Advanced", 13.5, UiKit.White, FontWeight.SemiBold),
+                IsExpanded = false,
+                HorizontalAlignment = HorizontalAlignment.Stretch,
+                Content = body
+            }
+        };
+    }
+
+    /// <summary>The offered daily limits, plus a saved value that is not one of them.</summary>
+    private IEnumerable<(double, string)> DailyLimitChoices()
+    {
+        var values = SpendingGuard.DailyLimitChoicesUsd.ToList();
+        if (!values.Contains(_state.DailySpendLimitUsd)) values.Add(_state.DailySpendLimitUsd);
+        return values.Order().Select(v => (v, SpendingGuard.FormatUsd(v)));
     }
 
     private static TextBox TextField(string value, Action<string> onCommit)
@@ -267,39 +334,31 @@ internal sealed class SettingsWindow : Window
         var stack = new StackPanel();
         var wake = UiKit.Combo(new[] { ("benson", "Benson"), ("hey benson", "Hey Benson") }, _state.WakeWord.ToLowerInvariant() == "hey benson" ? "hey benson" : "benson", v => _state.WakeWord = v);
         stack.Children.Add(UiKit.Section("Listening",
-            UiKit.Row("Listen for the wake word", UiKit.Toggle(_state.IsWakeListeningEnabled, v => _host.SetListening(v))),
+            UiKit.Row("Listen for the wake word", UiKit.Toggle(_state.IsWakeListeningEnabled, v => _host.SetListening(v)), "Listening pauses by itself while the computer is locked or asleep."),
             UiKit.Row("Wake phrase", wake, "\"Hey Benson\" wakes less often when people only mention the name."),
-            UiKit.Row("Pause while locked or asleep", UiKit.Toggle(_state.PauseListeningWhenLocked, v => _state.PauseListeningWhenLocked = v)),
             UiKit.Row("Chimes", UiKit.Toggle(_state.EnableChimes, v => _state.EnableChimes = v))));
 
-        var engines = new (STTProviderMode, string)[]
-        {
-            (STTProviderMode.Earlybird, "Earlybird (bundled, local)"),
-            (STTProviderMode.Parakeet, "Parakeet voice pack (local, more accurate)"),
-            (STTProviderMode.OpenAI, "OpenAI cloud refine"),
-            (STTProviderMode.Groq, "Groq cloud refine")
-        };
-        var sttMode = _state.SttMode == STTProviderMode.WindowsLocal ? STTProviderMode.Earlybird : _state.SttMode;
+        // Speech recognition picks itself: Earlybird hears the wake phrase and the voice pack transcribes commands.
         _voicePackStatus = UiKit.Text(VoicePackLine(), 11.5, UiKit.Muted, wrap: true);
-        var packChoice = UiKit.Combo(Enum.GetValues<ParakeetModelChoice>().Select(c => (c, $"{c.DisplayName()} ({c.ApproxDownloadLabel()})")), _state.ParakeetModelChoice, v => _state.ParakeetModelChoice = v);
+        _voicePackDownload = UiKit.Button("Download voice pack", _host.DownloadParakeet, primary: true);
+        _voicePackRemove = UiKit.Button("Remove", _host.RemoveParakeet, destructive: true);
+        SyncVoicePackButtons();
         stack.Children.Add(UiKit.Section("Speech recognition",
-            UiKit.Row("Engine", UiKit.Combo(engines, sttMode, v => _state.SttMode = v), "Speech is recognized on this computer unless you pick a cloud refine."),
-            UiKit.Row("Voice pack", packChoice),
+            UiKit.Text("Speech is recognized on this computer. Earlybird hears the wake phrase; the voice pack (Parakeet, in your language) writes down what you say, and Silero speech detection ignores noise.", 12, UiKit.Muted, wrap: true),
+            _voicePackStatus,
             new StackPanel
             {
                 Orientation = Orientation.Horizontal,
                 Spacing = 6,
-                Children = { UiKit.Button("Download voice pack", _host.DownloadParakeet, primary: true), UiKit.Button("Remove", _host.RemoveParakeet, destructive: true) }
-            },
-            _voicePackStatus,
-            UiKit.Row("Silero speech detection", UiKit.Toggle(_state.UseSileroVad, v => _state.UseSileroVad = v), "Small download; detects speech more reliably in noise.")));
+                Children = { _voicePackDownload, _voicePackRemove }
+            }));
 
         var devices = new List<(string, string)> { (string.Empty, "System default") };
         try { devices.AddRange(_host.Devices.GetInputDevices().Select(d => (d.Id, d.Name + (d.IsDefault ? " (default)" : string.Empty)))); } catch { }
         _micStatus = UiKit.Text(_host.MicFailure() ?? "Microphone ready.", 11.5, _host.MicFailure() is null ? UiKit.Muted : UiKit.ErrorText, wrap: true);
         stack.Children.Add(UiKit.Section("Microphone",
-            UiKit.Row("Input", UiKit.Combo(devices, _state.SelectedAudioInputDeviceId ?? string.Empty, v => _state.SelectedAudioInputDeviceId = v.Length == 0 ? null : v)),
-            UiKit.Row("Prefer the built-in mic over Bluetooth", UiKit.Toggle(_state.PreferBuiltInMicOverBluetooth, v => _state.PreferBuiltInMicOverBluetooth = v)),
+            UiKit.Row("Input", UiKit.Combo(devices, _state.SelectedAudioInputDeviceId ?? string.Empty, v => _state.SelectedAudioInputDeviceId = v.Length == 0 ? null : v),
+                "The built-in mic is used instead of a Bluetooth headset's when both are there."),
             new StackPanel { Orientation = Orientation.Horizontal, Spacing = 6, Children = { UiKit.Button("Retry microphone", _host.RetryMicrophone) } },
             _micStatus));
 
@@ -314,11 +373,31 @@ internal sealed class SettingsWindow : Window
     private string VoicePackLine()
     {
         string note = _state.ParakeetStatusNote;
+        if (_state.IsParakeetDownloading && !string.IsNullOrWhiteSpace(note)) return note;
+        if (!_state.IsEarlybirdAvailable) return "The Earlybird files are missing, so Benson cannot hear the wake phrase. Reinstall Benson.";
+        var choice = _state.ParakeetModelChoice;
+        if (_state.IsParakeetInstalled && _state.IsSileroVadInstalled)
+            return $"Ready: Earlybird + {choice.ShortName()} ({(choice == ParakeetModelChoice.EnglishV2 ? "English" : "25 languages")}).";
         if (!string.IsNullOrWhiteSpace(note)) return note;
-        return _state.IsParakeetInstalled ? $"{_state.ParakeetModelChoice.ShortName()} installed." : "Voice pack not downloaded. Earlybird works without it.";
+        return $"Earlybird works now. Download the voice pack ({choice.ShortName()}, {choice.ApproxDownloadLabel()}) for full accuracy.";
     }
 
-    public void RefreshVoicePack() => Dispatcher.UIThread.Post(() => { if (_voicePackStatus is not null) _voicePackStatus.Text = VoicePackLine(); });
+    private void SyncVoicePackButtons()
+    {
+        bool missing = AppState.NeedsVoicePack(_state.NeedsParakeet, _state.IsParakeetInstalled, _state.IsSileroVadInstalled);
+        if (_voicePackDownload is not null)
+        {
+            _voicePackDownload.IsVisible = missing;
+            _voicePackDownload.IsEnabled = !_state.IsParakeetDownloading;
+        }
+        if (_voicePackRemove is not null) _voicePackRemove.IsVisible = _state.IsParakeetInstalled && !_state.IsParakeetDownloading;
+    }
+
+    public void RefreshVoicePack() => Dispatcher.UIThread.Post(() =>
+    {
+        if (_voicePackStatus is not null) _voicePackStatus.Text = VoicePackLine();
+        SyncVoicePackButtons();
+    });
 
     public void RefreshMicStatus() => Dispatcher.UIThread.Post(() =>
     {
@@ -336,8 +415,7 @@ internal sealed class SettingsWindow : Window
         _shortcutStatus = UiKit.Text(_host.RefusedShortcuts(), 11.5, UiKit.Amber, wrap: true);
         stack.Children.Add(UiKit.Section("Keyboard",
             UiKit.Row("Command bar", UiKit.Combo(Enum.GetValues<CommandBarHotkey>().Select(h => (h, h.DisplayName())), _state.CommandBarHotkey, v => _state.CommandBarHotkey = v),
-                "Alt + Space opens the window menu in GNOME and Xfce, so Ctrl + Shift + Space is the default here."),
-            UiKit.Row("Stop", UiKit.Combo(Enum.GetValues<AbortHotkey>().Select(h => (h, h.DisplayName())), _state.AbortHotkey, v => _state.AbortHotkey = v), "Esc twice always works on X11."),
+                "Alt + Space opens the window menu in GNOME and Xfce, so Ctrl + Shift + Space is the default here. The stop shortcut is under Setup > Advanced."),
             UiKit.Row("Push to talk", UiKit.Combo(Enum.GetValues<PushToTalkTrigger>().Select(t => (t, t.DisplayName())), _state.PushToTalkTrigger, v => _state.PushToTalkTrigger = v)),
             _shortcutStatus));
 
@@ -362,6 +440,27 @@ internal sealed class SettingsWindow : Window
         return stack;
     }
 
+    /// <summary>One line, shown only while Privacy Shield (always on) cannot fully mask secrets here.</summary>
+    private Control MaskingLine(bool inSection)
+    {
+        string? warning = _host.PrivacyMaskingWarning?.Invoke();
+        var line = UiKit.Text(warning ?? string.Empty, 11.5, UiKit.Amber, wrap: true);
+        Control host = inSection ? UiKit.Section("Privacy Shield", line) : line;
+        host.IsVisible = warning is not null;
+        _maskingLines.Add((host, line));
+        return host;
+    }
+
+    public void RefreshPrivacyMasking() => Dispatcher.UIThread.Post(() =>
+    {
+        string? warning = _host.PrivacyMaskingWarning?.Invoke();
+        foreach (var (host, line) in _maskingLines)
+        {
+            line.Text = warning ?? string.Empty;
+            host.IsVisible = warning is not null;
+        }
+    });
+
     public void RefreshShortcutStatus() => Dispatcher.UIThread.Post(() => { if (_shortcutStatus is not null) _shortcutStatus.Text = _host.RefusedShortcuts(); });
 
     private static Control Mono(string text) => new Border
@@ -377,25 +476,44 @@ internal sealed class SettingsWindow : Window
     private Control BuildPrivacy()
     {
         var stack = new StackPanel();
-        var excluded = new TextBox { Text = _state.ExcludedPrivacyApps, AcceptsReturn = false, TextWrapping = TextWrapping.Wrap, MinWidth = 300, FontSize = 12 };
-        excluded.LostFocus += (_, _) => _state.ExcludedPrivacyApps = (excluded.Text ?? string.Empty).Trim();
+        var hidden = new TextBox
+        {
+            Name = "HiddenAppsAndSites",
+            Text = string.Join(", ", _state.ExcludedEntries()),
+            AcceptsReturn = false,
+            TextWrapping = TextWrapping.Wrap,
+            MinWidth = 300,
+            FontSize = 12
+        };
+        // One list for apps and sites: a web address is kept as its host ("https://online.mybank.com/x" becomes
+        // "online.mybank.com").
+        hidden.LostFocus += (_, _) =>
+        {
+            _state.ExcludedPrivacyApps = NormalizedHiddenList(hidden.Text);
+            hidden.Text = string.Join(", ", _state.ExcludedEntries());
+        };
         stack.Children.Add(UiKit.Section("Privacy Shield",
-            UiKit.Row("Privacy Shield", UiKit.Toggle(_state.EnablePrivacyShield, v => _state.EnablePrivacyShield = v),
-                "Hides password managers and the apps below from screenshots and the accessibility tree, and masks password fields and keys shown on screen."),
-            UiKit.Text("Hidden apps (comma separated)", 12),
-            excluded));
+            UiKit.Text("Always on. Benson never looks at or acts in the apps and sites below, password managers and wallets, or bank and password manager sites, and it masks password fields and keys shown on screen.", 12, UiKit.Muted, wrap: true),
+            MaskingLine(inSection: false),
+            UiKit.Text("Hidden apps and sites (comma separated)", 12),
+            hidden));
         stack.Children.Add(UiKit.Section("Safety",
-            UiKit.Row("Confirm risky actions", UiKit.Toggle(_state.RequireVoiceConfirmation, v => _state.RequireVoiceConfirmation = v), "Ask before deleting, buying, sending or changing settings."),
-            UiKit.Row("Confirm before sending", UiKit.Toggle(_state.ConfirmSends, v => _state.ConfirmSends = v)),
-            UiKit.Row("Guard unrequested links", UiKit.Toggle(_state.GuardUnrequestedLinks, v => _state.GuardUnrequestedLinks = v)),
-            UiKit.Row("Allow shell commands", UiKit.Toggle(_state.AllowShellCommands, v => _state.AllowShellCommands = v), "Short bash commands in a clean environment; risky ones always ask.")));
-        var port = new NumericUpDown { Value = _state.CdpPort, Minimum = 1024, Maximum = 65535, Increment = 1, FormatString = "0", MinWidth = 120 };
-        port.ValueChanged += (_, _) => { if (port.Value is { } v) _state.CdpPort = (int)v; };
-        stack.Children.Add(UiKit.Section("Browser bridge",
-            UiKit.Row("Use the browser's debugging port", UiKit.Toggle(_state.EnableBrowserCdp, v => _state.EnableBrowserCdp = v),
-                "Faster tab switching and page reading in Chrome or Chromium started with --remote-debugging-port. Local only."),
-            UiKit.Row("Port", port)));
+            UiKit.Row("Confirm risky actions", UiKit.Toggle(_state.RequireVoiceConfirmation, v => _state.RequireVoiceConfirmation = v),
+                "Ask before deleting, buying, sending or changing settings. Anything after reading web or message content always asks.")));
         return stack;
+    }
+
+    /// <summary>The hidden list as typed, with each web address kept as its host and repeats dropped.</summary>
+    internal static string NormalizedHiddenList(string? typed)
+    {
+        var seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        var entries = new List<string>();
+        foreach (var raw in SensitiveSites.SplitEntries(typed))
+        {
+            var entry = SensitiveSites.StoredEntry(raw);
+            if (entry.Length > 0 && seen.Add(entry)) entries.Add(entry);
+        }
+        return string.Join(", ", entries);
     }
 
     // ---------------- About ----------------

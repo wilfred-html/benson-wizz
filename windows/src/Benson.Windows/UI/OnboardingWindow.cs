@@ -17,8 +17,9 @@ namespace Benson.Windows.UI;
 
 /// <summary>
 /// Compact first-run and required voice-pack setup window for Benson on Windows.
-/// Matches the neutral dark aesthetic and ensures Silero VAD + Parakeet are installed before first use
-/// (unless the user explicitly selects OpenAI or Groq cloud transcription, or hits a download failure).
+/// Matches the neutral dark aesthetic and installs Silero VAD + Parakeet before first use. Speech recognition
+/// picks itself: the voice pack follows the person's languages, and Windows Speech takes commands in a language
+/// the voice pack does not cover.
 /// </summary>
 internal sealed class OnboardingWindow : Wpf.Window
 {
@@ -64,14 +65,11 @@ internal sealed class OnboardingWindow : Wpf.Window
     private int _validationGeneration;
     private CancellationTokenSource? _validationCts;
 
-    private bool _useCloudStt;
-    private bool _voiceModeEditedByUser;
-    private STTProviderMode _cloudStt;
-    private string _pendingGroqKey = string.Empty;
     private bool _isDownloading;
     private bool _downloadFailed;
     private string? _downloadError;
     private bool _closed;
+    private WpfControls.TextBlock? _donePendingText;
 
     // Live-updated controls on step 1
     private readonly List<WpfControls.Button> _providerTabBtns = [];
@@ -89,9 +87,7 @@ internal sealed class OnboardingWindow : Wpf.Window
     private WpfControls.Button? _voicePrimaryBtn;
     private WpfControls.Button? _voiceBackBtn;
     private WpfControls.Button? _voiceFallbackBtn;
-    private WpfControls.Button? _voiceModeToggleBtn;
     private WpfControls.TextBlock? _micStatusText;
-    private readonly List<WpfControls.Button> _parakeetChoiceBtns = [];
 
     public OnboardingWindow(
         AppState state,
@@ -120,8 +116,6 @@ internal sealed class OnboardingWindow : Wpf.Window
         _localModel = isLocal && !string.IsNullOrWhiteSpace(_state.CustomModelId)
             ? _state.CustomModelId
             : "qwen2.5vl:7b";
-        _useCloudStt = _state.SttMode is STTProviderMode.OpenAI or STTProviderMode.Groq;
-        _cloudStt = _state.SttMode == STTProviderMode.Groq ? STTProviderMode.Groq : STTProviderMode.OpenAI;
 
         Title = "Benson Setup";
         Width = 460;
@@ -238,7 +232,6 @@ internal sealed class OnboardingWindow : Wpf.Window
             or nameof(AppState.IsSileroVadDownloading)
             or nameof(AppState.HasOpenAIKey)
             or nameof(AppState.HasOpenRouterKey)
-            or nameof(AppState.HasGroqKey)
             or nameof(AppState.HasAnthropicKey)
             or nameof(AppState.Permissions)))
         {
@@ -249,6 +242,7 @@ internal sealed class OnboardingWindow : Wpf.Window
         {
             if (_closed) return;
             if (_step == VoiceStep) RefreshVoiceStepVisuals();
+            else if (_step == DoneStep) RefreshDonePendingNote();
         }
 
         if (Dispatcher.CheckAccess()) Update();
@@ -265,14 +259,13 @@ internal sealed class OnboardingWindow : Wpf.Window
         _sileroBadge = null;
         _parakeetBadge = null;
         _parakeetDetail = null;
+        _donePendingText = null;
         _voiceProgressBar = null;
         _downloadErrorText = null;
         _voicePrimaryBtn = null;
         _voiceBackBtn = null;
         _voiceFallbackBtn = null;
-        _voiceModeToggleBtn = null;
         _micStatusText = null;
-        _parakeetChoiceBtns.Clear();
     }
 
     private void CancelKeyValidation()
@@ -321,21 +314,29 @@ internal sealed class OnboardingWindow : Wpf.Window
         {
             _state.UpdatesAutomatically = yes;
             GoTo(VoiceStep);
-        }, orbMargin: 22);
+        }, markMargin: 22);
     }
 
     /// <summary>The question about automatic updates, for this window and for <see cref="UpdateQuestionWindow"/>.</summary>
-    internal static WpfControls.Grid BuildUpdateQuestion(Action<bool> onAnswer, double orbMargin)
+    internal static WpfControls.Grid BuildUpdateQuestion(Action<bool> onAnswer, double markMargin)
     {
         var grid = new WpfControls.Grid();
         grid.RowDefinitions.Add(new WpfControls.RowDefinition { Height = new Wpf.GridLength(1, Wpf.GridUnitType.Star) });
         grid.RowDefinitions.Add(new WpfControls.RowDefinition { Height = Wpf.GridLength.Auto });
 
         var center = new WpfControls.StackPanel { VerticalAlignment = Wpf.VerticalAlignment.Center };
-        var orb = BuildOrb("\u2191", 22);
-        orb.HorizontalAlignment = Wpf.HorizontalAlignment.Center;
-        orb.Margin = new Wpf.Thickness(0, 0, 0, orbMargin);
-        center.Children.Add(orb);
+        var mark = new WpfControls.Grid { HorizontalAlignment = Wpf.HorizontalAlignment.Center, Margin = new Wpf.Thickness(0, 0, 0, markMargin) };
+        mark.Children.Add(new BensonMarkView(72, showsPointer: false));
+        mark.Children.Add(new WpfControls.TextBlock
+        {
+            Text = "\u2191",
+            FontSize = 28,
+            FontWeight = Wpf.FontWeights.Bold,
+            Foreground = WpfHelpers.WhiteBrush,
+            HorizontalAlignment = Wpf.HorizontalAlignment.Center,
+            VerticalAlignment = Wpf.VerticalAlignment.Center
+        });
+        center.Children.Add(mark);
         center.Children.Add(new WpfControls.TextBlock
         {
             Text = UpdateText.Question,
@@ -379,9 +380,9 @@ internal sealed class OnboardingWindow : Wpf.Window
             VerticalAlignment = Wpf.VerticalAlignment.Center,
             HorizontalAlignment = Wpf.HorizontalAlignment.Center
         };
-        var orb = BuildOrb(complete: false);
-        orb.Margin = new Wpf.Thickness(0, 0, 0, 22);
-        center.Children.Add(orb);
+        var mark = new BensonMarkView(72) { Margin = new Wpf.Thickness(0, 0, 0, 22) };
+        mark.Show(BensonMark.Palette.Blue, BensonMark.Motion.Breathing);
+        center.Children.Add(mark);
         center.Children.Add(new WpfControls.TextBlock
         {
             Text = "Meet Benson",
@@ -810,6 +811,7 @@ internal sealed class OnboardingWindow : Wpf.Window
 
         if (RequiresParakeet())
         {
+            // The voice pack follows the person's languages: English (v2) or Multilingual (v3).
             var pkChoice = _state.ParakeetModelChoice;
             var pkRow = MakeModelRow(
                 "Parakeet Voice Model",
@@ -818,44 +820,14 @@ internal sealed class OnboardingWindow : Wpf.Window
                 out _parakeetDetail);
             pkRow.Margin = new Wpf.Thickness(0, 8, 0, 0);
             stack.Children.Add(pkRow);
-
-            var pkSeg = new WpfControls.Grid();
-            var pkOpts = Enum.GetValues<ParakeetModelChoice>();
-            for (int i = 0; i < pkOpts.Length; i++)
-            {
-                pkSeg.ColumnDefinitions.Add(new WpfControls.ColumnDefinition { Width = new Wpf.GridLength(1, Wpf.GridUnitType.Star) });
-                var opt = pkOpts[i];
-                bool active = pkChoice == opt;
-                var b = WpfHelpers.MakeModernButton(
-                    content: $"{opt.DisplayName()} · {opt.ApproxDownloadLabel()}",
-                    onClick: () =>
-                    {
-                        _state.ParakeetModelChoice = opt;
-                        _downloadFailed = false;
-                        _downloadError = null;
-                        RenderStep();
-                    },
-                    cornerRadius: 13,
-                    padding: new Wpf.Thickness(0, 3, 0, 3),
-                    background: active ? SegmentActiveBrush : WpfHelpers.TransparentBrush,
-                    hoverBackground: active ? SegmentActiveBrush : WpfHelpers.HexBrush("#18FFFFFF"),
-                    foreground: active ? WpfHelpers.WhiteBrush : WpfHelpers.TextSecondaryBrush,
-                    borderBrush: WpfHelpers.TransparentBrush,
-                    fontSize: 11);
-                b.Height = 26;
-                WpfControls.Grid.SetColumn(b, i);
-                pkSeg.Children.Add(b);
-                _parakeetChoiceBtns.Add(b);
-            }
-            var pkSegWrap = WpfHelpers.MakeRoundedBorder(pkSeg, cornerRadius: 15, background: SegmentTrackBrush, padding: new Wpf.Thickness(3));
-            pkSegWrap.Margin = new Wpf.Thickness(0, 8, 0, 0);
-            stack.Children.Add(pkSegWrap);
         }
-        else if (!_useCloudStt)
+        else
         {
             var winSpeechRow = MakeModelRow(
                 "Windows Speech",
-                "Active in Settings (no Parakeet download needed)",
+                _state.UsesSystemSpeechForCommands
+                    ? "Transcribes commands in your language (built in, no download)"
+                    : "Built-in speech recognition (no download needed)",
                 out var winBadge,
                 out _);
             winBadge.Text = "\u2713 Ready";
@@ -863,92 +835,9 @@ internal sealed class OnboardingWindow : Wpf.Window
             winSpeechRow.Margin = new Wpf.Thickness(0, 8, 0, 0);
             stack.Children.Add(winSpeechRow);
         }
-        else
-        {
-            var seg = new WpfControls.Grid();
-            seg.ColumnDefinitions.Add(new WpfControls.ColumnDefinition { Width = new Wpf.GridLength(1, Wpf.GridUnitType.Star) });
-            seg.ColumnDefinitions.Add(new WpfControls.ColumnDefinition { Width = new Wpf.GridLength(1, Wpf.GridUnitType.Star) });
-            var cloudOpts = new[] { (STTProviderMode.OpenAI, "OpenAI"), (STTProviderMode.Groq, "Groq") };
-            for (int i = 0; i < cloudOpts.Length; i++)
-            {
-                var (mode, label) = cloudOpts[i];
-                bool active = _cloudStt == mode;
-                var b = WpfHelpers.MakeModernButton(
-                    content: label,
-                    onClick: () => { _voiceModeEditedByUser = true; _cloudStt = mode; _downloadError = null; RenderStep(); },
-                    cornerRadius: 14,
-                    padding: new Wpf.Thickness(0, 4, 0, 4),
-                    background: active ? SegmentActiveBrush : WpfHelpers.TransparentBrush,
-                    hoverBackground: active ? SegmentActiveBrush : WpfHelpers.HexBrush("#18FFFFFF"),
-                    foreground: active ? WpfHelpers.WhiteBrush : WpfHelpers.TextSecondaryBrush,
-                    borderBrush: WpfHelpers.TransparentBrush,
-                    fontSize: 12);
-                b.Height = 28;
-                WpfControls.Grid.SetColumn(b, i);
-                seg.Children.Add(b);
-            }
-            var segWrap = WpfHelpers.MakeRoundedBorder(seg, cornerRadius: 16, background: SegmentTrackBrush, padding: new Wpf.Thickness(3));
-            segWrap.Margin = new Wpf.Thickness(0, 12, 0, 0);
-            stack.Children.Add(segWrap);
-
-            if (_cloudStt == STTProviderMode.Groq && !_state.HasGroqKey)
-            {
-                stack.Children.Add(new WpfControls.TextBlock
-                {
-                    Text = "Groq API key",
-                    FontSize = 11.5,
-                    Foreground = WpfHelpers.TextSecondaryBrush,
-                    Margin = new Wpf.Thickness(0, 10, 0, 5)
-                });
-                var (pbCont, pb, _) = WpfHelpers.MakeDarkPasswordBox("gsk_...", fontSize: 12, height: 34);
-                pb.FontFamily = WpfHelpers.MonoFont;
-                pb.PasswordChanged += (_, _) =>
-                {
-                    _pendingGroqKey = pb.Password ?? string.Empty;
-                    RefreshVoiceStepVisuals();
-                };
-                stack.Children.Add(pbCont);
-            }
-            else if (_cloudStt == STTProviderMode.OpenAI && !_state.HasOpenAIKey)
-            {
-                stack.Children.Add(new WpfControls.TextBlock
-                {
-                    Text = "Add an OpenAI API key in step 1 (or in Settings) to use OpenAI cloud voice.",
-                    FontSize = 11.5,
-                    Foreground = WpfHelpers.AccentAmberBrush,
-                    TextWrapping = Wpf.TextWrapping.Wrap,
-                    Margin = new Wpf.Thickness(0, 8, 0, 0)
-                });
-            }
-        }
-
-        _voiceModeToggleBtn = WpfHelpers.MakeModernButton(
-            content: RequiresParakeet()
-                ? "Use cloud transcription instead (OpenAI / Groq)"
-                : "Use offline Parakeet voice pack instead ($0)",
-            onClick: () =>
-            {
-                bool switchToCloud = RequiresParakeet();
-                _voiceModeEditedByUser = true;
-                _useCloudStt = switchToCloud;
-                _downloadFailed = false;
-                _downloadError = null;
-                RenderStep();
-            },
-            cornerRadius: 6,
-            padding: new Wpf.Thickness(0, 4, 0, 4),
-            background: WpfHelpers.TransparentBrush,
-            hoverBackground: WpfHelpers.TransparentBrush,
-            foreground: WpfHelpers.TextSecondaryBrush,
-            borderBrush: WpfHelpers.TransparentBrush,
-            fontSize: 11.5,
-            fontWeight: Wpf.FontWeights.Medium);
-        _voiceModeToggleBtn.HorizontalAlignment = Wpf.HorizontalAlignment.Left;
-        _voiceModeToggleBtn.Margin = new Wpf.Thickness(0, 6, 0, 0);
-        stack.Children.Add(_voiceModeToggleBtn);
 
         // Compact mic check row
-        var micGrid = new WpfControls.Grid { Margin = new Wpf.Thickness(0, 10, 0, 0) };
+        var micGrid = new WpfControls.Grid();
         micGrid.ColumnDefinitions.Add(new WpfControls.ColumnDefinition { Width = new Wpf.GridLength(1, Wpf.GridUnitType.Star) });
         micGrid.ColumnDefinitions.Add(new WpfControls.ColumnDefinition { Width = Wpf.GridLength.Auto });
         _micStatusText = new WpfControls.TextBlock
@@ -970,7 +859,9 @@ internal sealed class OnboardingWindow : Wpf.Window
         WpfControls.Grid.SetColumn(micBtn, 1);
         micGrid.Children.Add(_micStatusText);
         micGrid.Children.Add(micBtn);
-        stack.Children.Add(WpfHelpers.MakeRoundedBorder(micGrid, cornerRadius: 11, background: CardBrush, borderBrush: CardBorderBrush, borderThickness: 0.8, padding: new Wpf.Thickness(12, 6, 10, 6)));
+        var micRow = WpfHelpers.MakeRoundedBorder(micGrid, cornerRadius: 11, background: CardBrush, borderBrush: CardBorderBrush, borderThickness: 0.8, padding: new Wpf.Thickness(12, 8, 10, 8));
+        micRow.Margin = new Wpf.Thickness(0, 8, 0, 0);
+        stack.Children.Add(micRow);
 
         _voiceProgressBar = new WpfControls.ProgressBar
         {
@@ -998,7 +889,7 @@ internal sealed class OnboardingWindow : Wpf.Window
         grid.Children.Add(stack);
 
         var footerStack = new WpfControls.StackPanel();
-        _voicePrimaryBtn = MakePrimaryPill("Download Voice Pack", OnVoicePrimaryClicked, highlighted: true);
+        _voicePrimaryBtn = MakePrimaryPill(VoicePackSetup.PrimaryButtonTitle, OnVoicePrimaryClicked, highlighted: true);
         Action? backAction = _initialStep == 0 ? () => GoTo(1) : null;
         footerStack.Children.Add(MakeFooterRow(backAction, _voicePrimaryBtn, out _voiceBackBtn));
 
@@ -1025,31 +916,16 @@ internal sealed class OnboardingWindow : Wpf.Window
         return grid;
     }
 
-    private STTProviderMode EffectiveSttMode()
-    {
-        if (!_voiceModeEditedByUser) return _state.SttMode;
-        if (_useCloudStt) return _cloudStt;
-        return EarlybirdLocalStt.IsAvailableOnDisk() ? STTProviderMode.Earlybird : STTProviderMode.Parakeet;
-    }
+    private bool RequiresParakeet() => _state.NeedsParakeet;
 
-    private bool RequiresParakeet() => EffectiveSttMode().RequiresParakeet();
-
-    private bool RequiresSilero() => _state.UseSileroVad;
-
-    private bool IsCloudKeyReady()
-    {
-        if (!EffectiveSttMode().IsCloud()) return true;
-        return _cloudStt == STTProviderMode.OpenAI
-            ? _state.HasOpenAIKey
-            : (_state.HasGroqKey || _pendingGroqKey.Trim().Length >= 6);
-    }
+    // Smart speech detection (Silero) is always on.
+    private static bool RequiresSilero() => true;
 
     private bool AreRequiredModelsInstalled() =>
         !AppState.NeedsVoicePack(
-            EffectiveSttMode(),
+            _state.NeedsParakeet,
             _state.IsParakeetInstalled,
-            _state.IsSileroVadInstalled,
-            _state.UseSileroVad);
+            _state.IsSileroVadInstalled);
 
     private void RefreshVoiceStepVisuals()
     {
@@ -1059,15 +935,12 @@ internal sealed class OnboardingWindow : Wpf.Window
             || (needsSilero && _state.IsSileroVadDownloading)
             || (needsParakeet && _state.IsParakeetDownloading);
         bool ready = AreRequiredModelsInstalled();
-        bool keyOk = IsCloudKeyReady();
 
         if (_sileroBadge is not null)
         {
-            (_sileroBadge.Text, _sileroBadge.Foreground) = !needsSilero
-                ? ("Off in Settings", WpfHelpers.TextSecondaryBrush)
-                : _state.IsSileroVadInstalled
+            (_sileroBadge.Text, _sileroBadge.Foreground) = _state.IsSileroVadInstalled
                     ? ("\u2713 Ready", WpfHelpers.AccentGreenBrush)
-                    : (busy ? "Downloading\u2026" : (_downloadFailed ? "Failed" : "Required"),
+                    : (busy ? "Downloading\u2026" : (_downloadFailed ? "Failed" : "~2 MB"),
                        _downloadFailed && !busy ? WpfHelpers.AccentAmberBrush : WpfHelpers.TextSecondaryBrush);
         }
 
@@ -1075,19 +948,19 @@ internal sealed class OnboardingWindow : Wpf.Window
         {
             (_parakeetBadge.Text, _parakeetBadge.Foreground) = _state.IsParakeetInstalled
                 ? ("\u2713 Ready", WpfHelpers.AccentGreenBrush)
-                : (busy ? "Downloading\u2026" : (_downloadFailed ? "Failed" : "Required"),
+                : (busy ? "Downloading\u2026" : (_downloadFailed ? "Failed" : _state.ParakeetModelChoice.ApproxDownloadLabel()),
                    _downloadFailed && !busy ? WpfHelpers.AccentAmberBrush : WpfHelpers.TextSecondaryBrush);
         }
 
         if (_parakeetDetail is not null)
         {
             var pkChoice = _state.ParakeetModelChoice;
-            if (_state.IsParakeetInstalled)
-                _parakeetDetail.Text = $"{pkChoice.ShortName()} installed ($0 offline).";
-            else if (busy && !string.IsNullOrWhiteSpace(_state.ParakeetStatusNote))
-                _parakeetDetail.Text = _state.ParakeetStatusNote;
-            else
-                _parakeetDetail.Text = $"{pkChoice.ShortName()} ({pkChoice.ApproxDownloadLabel()}, $0, one-time download)";
+            _parakeetDetail.Text = VoicePackSetup.ModelDetail(
+                _state.IsParakeetInstalled,
+                busy,
+                _state.ParakeetStatusNote,
+                pkChoice.ShortName(),
+                pkChoice.ApproxDownloadLabel());
         }
 
         if (_micStatusText is not null)
@@ -1115,59 +988,42 @@ internal sealed class OnboardingWindow : Wpf.Window
 
         if (_voicePrimaryBtn is not null)
         {
-            _voicePrimaryBtn.Content = ready
-                ? "Finish Setup"
-                : busy
-                    ? "Downloading Voice Pack\u2026"
-                    : (_downloadFailed ? "Retry Voice Pack Download" : "Download Voice Pack");
-            bool canClick = keyOk && !busy;
-            _voicePrimaryBtn.IsEnabled = canClick;
-            _voicePrimaryBtn.Background = canClick ? PrimaryBgBrush : MutedBgBrush;
-            _voicePrimaryBtn.Foreground = canClick ? PrimaryFgBrush : MutedFgBrush;
+            // Setup never waits for the voice pack: a missing pack keeps downloading in the background.
+            _voicePrimaryBtn.Content = VoicePackSetup.PrimaryButtonTitle;
+            _voicePrimaryBtn.IsEnabled = true;
+            _voicePrimaryBtn.Background = PrimaryBgBrush;
+            _voicePrimaryBtn.Foreground = PrimaryFgBrush;
         }
 
-        if (_voiceBackBtn is not null) _voiceBackBtn.IsEnabled = !busy;
-        if (_voiceModeToggleBtn is not null) _voiceModeToggleBtn.IsEnabled = !busy;
-        foreach (var b in _parakeetChoiceBtns) b.IsEnabled = !busy;
+        if (_voiceBackBtn is not null) _voiceBackBtn.IsEnabled = true;
         if (_voiceFallbackBtn is not null)
         {
             _voiceFallbackBtn.Visibility = Wpf.Visibility.Collapsed;
         }
     }
 
+    /// <summary>
+    /// Finishes setup at once. Missing voice-pack models start (or keep) downloading in the background;
+    /// voice uses the built-in engine until they are ready, and typed commands never wait.
+    /// </summary>
     private void OnVoicePrimaryClicked()
     {
-        if (AreRequiredModelsInstalled())
+        if (!AreRequiredModelsInstalled())
         {
-            CompleteVoiceSetup(fallbackOffline: false);
-            return;
+            _state.VoicePackPendingFromSetup = true;
+            if (RequiresSilero() && !_state.IsSileroVadInstalled && !_state.IsSileroVadDownloading) _ = _onDownloadSileroVad();
+            if (RequiresParakeet() && !_state.IsParakeetInstalled && !_state.IsParakeetDownloading) _ = _onDownloadParakeet();
         }
-        _ = DownloadVoicePackAsync();
+        CompleteVoiceSetup(fallbackOffline: false);
     }
 
     private async Task DownloadVoicePackAsync()
     {
         if (_isDownloading) return;
-        if (EffectiveSttMode() == STTProviderMode.Groq && !_state.HasGroqKey)
-        {
-            string trimmed = _pendingGroqKey.Trim();
-            if (!_secrets.Save(trimmed, SecretAccount.Groq))
-            {
-                _downloadError = "Could not save Groq API key to Windows Credential Manager.";
-                RefreshVoiceStepVisuals();
-                return;
-            }
-            _pendingGroqKey = string.Empty;
-            _state.RefreshSecretStatus();
-        }
 
         _isDownloading = true;
         _downloadFailed = false;
         _downloadError = null;
-        if (_voiceModeEditedByUser)
-        {
-            _state.SttMode = EffectiveSttMode();
-        }
         RefreshVoiceStepVisuals();
 
         try
@@ -1208,25 +1064,6 @@ internal sealed class OnboardingWindow : Wpf.Window
 
     private void CompleteVoiceSetup(bool fallbackOffline)
     {
-        if (EffectiveSttMode() == STTProviderMode.Groq && !_state.HasGroqKey)
-        {
-            string trimmed = _pendingGroqKey.Trim();
-            if (trimmed.Length > 0)
-            {
-                if (!_secrets.Save(trimmed, SecretAccount.Groq))
-                {
-                    _downloadError = "Could not save Groq API key to Windows Credential Manager.";
-                    RefreshVoiceStepVisuals();
-                    return;
-                }
-                _pendingGroqKey = string.Empty;
-                _state.RefreshSecretStatus();
-            }
-        }
-        if (_voiceModeEditedByUser)
-        {
-            _state.SttMode = EffectiveSttMode();
-        }
         _state.HasCompletedOnboarding = true;
         if (fallbackOffline) Close();
         else GoTo(DoneStep);
@@ -1243,10 +1080,18 @@ internal sealed class OnboardingWindow : Wpf.Window
             VerticalAlignment = Wpf.VerticalAlignment.Center,
             HorizontalAlignment = Wpf.HorizontalAlignment.Stretch
         };
-        var orb = BuildOrb(complete: true);
-        orb.HorizontalAlignment = Wpf.HorizontalAlignment.Center;
-        orb.Margin = new Wpf.Thickness(0, 0, 0, 20);
-        center.Children.Add(orb);
+        var done = new WpfControls.Grid { HorizontalAlignment = Wpf.HorizontalAlignment.Center, Margin = new Wpf.Thickness(0, 0, 0, 20) };
+        done.Children.Add(new BensonMarkView(72, showsPointer: false));
+        done.Children.Add(new WpfControls.TextBlock
+        {
+            Text = "\u2713",
+            FontSize = 28,
+            FontWeight = Wpf.FontWeights.Bold,
+            Foreground = WpfHelpers.WhiteBrush,
+            HorizontalAlignment = Wpf.HorizontalAlignment.Center,
+            VerticalAlignment = Wpf.VerticalAlignment.Center
+        });
+        center.Children.Add(done);
         center.Children.Add(new WpfControls.TextBlock
         {
             Text = "You're all set",
@@ -1264,6 +1109,16 @@ internal sealed class OnboardingWindow : Wpf.Window
             LineHeight = 19,
             Margin = new Wpf.Thickness(0, 8, 0, 20)
         });
+        _donePendingText = new WpfControls.TextBlock
+        {
+            FontSize = 11.5,
+            Foreground = WpfHelpers.TextSecondaryBrush,
+            TextAlignment = Wpf.TextAlignment.Center,
+            TextWrapping = Wpf.TextWrapping.Wrap,
+            Margin = new Wpf.Thickness(6, 0, 6, 14)
+        };
+        center.Children.Add(_donePendingText);
+        RefreshDonePendingNote();
         var tip1 = MakeTipCard("\"Benson, open YouTube\"", "Say it once, then keep talking naturally");
         var tip2 = MakeTipCard(_state.CommandBarHotkey.DisplayName(), "Type silently from the command bar anytime");
         tip2.Margin = new Wpf.Thickness(0, 10, 0, 0);
@@ -1278,40 +1133,14 @@ internal sealed class OnboardingWindow : Wpf.Window
         return grid;
     }
 
-    private static WpfControls.Grid BuildOrb(bool complete) => complete ? BuildOrb("\u2713", 24) : BuildOrb("\u27A4", 20);
-    private static WpfControls.Grid BuildOrb(string glyph, double glyphSize)
+    private void RefreshDonePendingNote()
     {
-        var box = new WpfControls.Grid { Width = 72, Height = 72 };
-        var grad = new WpfMedia.RadialGradientBrush
-        {
-            GradientOrigin = new Wpf.Point(0.32, 0.28),
-            Center = new Wpf.Point(0.45, 0.45),
-            RadiusX = 0.65,
-            RadiusY = 0.65
-        };
-        grad.GradientStops.Add(new WpfMedia.GradientStop(WpfHelpers.HexColor("#FFD6F0FF"), 0.0));
-        grad.GradientStops.Add(new WpfMedia.GradientStop(WpfHelpers.HexColor("#FF57B8FF"), 0.42));
-        grad.GradientStops.Add(new WpfMedia.GradientStop(WpfHelpers.HexColor("#FF247DF5"), 1.0));
-        grad.Freeze();
-
-        var circle = new WpfShapes.Ellipse
-        {
-            Width = 64,
-            Height = 64,
-            Fill = grad,
-            Effect = WpfHelpers.MakeShadow(blurRadius: 20, shadowDepth: 4, opacity: 0.40, color: WpfHelpers.HexColor("#FF247DF5"))
-        };
-        box.Children.Add(circle);
-        box.Children.Add(new WpfControls.TextBlock
-        {
-            Text = glyph,
-            FontSize = glyphSize,
-            FontWeight = Wpf.FontWeights.SemiBold,
-            Foreground = WpfHelpers.WhiteBrush,
-            HorizontalAlignment = Wpf.HorizontalAlignment.Center,
-            VerticalAlignment = Wpf.VerticalAlignment.Center
-        });
-        return box;
+        if (_donePendingText is null) return;
+        string? note = RequiresParakeet() || RequiresSilero()
+            ? VoicePackSetup.PendingNote(AreRequiredModelsInstalled(), _state.IsParakeetDownloading || _state.IsSileroVadDownloading)
+            : null;
+        _donePendingText.Text = note ?? string.Empty;
+        _donePendingText.Visibility = note is null ? Wpf.Visibility.Collapsed : Wpf.Visibility.Visible;
     }
 
     private static WpfControls.StackPanel MakeStepHeader(string title, string subtitle)

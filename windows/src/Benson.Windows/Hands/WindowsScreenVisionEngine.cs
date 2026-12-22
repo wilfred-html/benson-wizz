@@ -1422,14 +1422,16 @@ public sealed class WindowsScreenVisionEngine : IScreenVisionEngine
 
     private static string ComputeExcludedKey(IReadOnlySet<string> excluded)
     {
-        if (excluded is null || excluded.Count == 0) return string.Empty;
+        // A frame taken before a browser was hidden for a sensitive site (or shown again) never matches after.
+        string siteKey = $"|s{SensitiveSiteGuard.Shared.Generation}";
+        if (excluded is null || excluded.Count == 0) return siteKey;
         var sorted = new SortedSet<string>(StringComparer.Ordinal);
         foreach (string item in excluded)
         {
             string norm = PrivacyAppPolicy.NormalizeProcessName(item);
             if (norm.Length > 0) sorted.Add(norm);
         }
-        return sorted.Count == 0 ? string.Empty : string.Join("\0", sorted);
+        return (sorted.Count == 0 ? string.Empty : string.Join("\0", sorted)) + siteKey;
     }
 
     private static bool IsFrontmostSelfOrBlocked(int? frontmostPid, IReadOnlySet<string> excluded)

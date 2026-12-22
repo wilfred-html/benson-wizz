@@ -1,0 +1,89 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <title>Benson extension test page</title>
+  <style>
+    body { font: 15px/1.4 -apple-system, sans-serif; margin: 16px; }
+    section { margin: 10px 0; padding: 8px; border: 1px solid #ddd; }
+    #scroller { height: 80px; overflow: auto; border: 1px solid #999; }
+    #scroller div { height: 400px; }
+    .fake-check input { position: absolute; opacity: 0; width: 1px; height: 1px; }
+    .fake-check span { display: inline-block; padding: 4px 8px; border: 1px solid #333; cursor: pointer; }
+    #covered-wrap { position: relative; display: inline-block; }
+    #cover { position: absolute; inset: 0; background: rgba(0,0,0,.5); }
+    .card { display: inline-block; padding: 6px 10px; border: 1px solid #333; cursor: pointer; }
+    #tall { height: 2200px; }
+  </style>
+</head>
+<body>
+  <h1>Benson test page</h1>
+  <p id="status">idle</p>
+  <p id="echo"></p>
+
+  <section>
+    <button id="hello-button" type="button">Say hello</button>
+    <button id="disabled-button" type="button" disabled>Can't press</button>
+    <a id="same-tab-link" href="second.html">Go to the second page</a>
+    <a id="new-tab-link" href="second.html?from=new-tab" target="_blank">Open in a new tab</a>
+    <div class="card" id="card" onclick="setStatus('card clicked')">Clickable card</div>
+    <div id="covered-wrap"><button id="covered-button" type="button">Covered</button><div id="cover"></div></div>
+  </section>
+
+  <section>
+    <label for="name">Your name</label>
+    <input id="name" name="name" type="text" placeholder="Name">
+    <textarea id="notes" aria-label="Notes"></textarea>
+    <div id="editor" contenteditable="true" aria-label="Rich editor" style="border:1px solid #999;min-height:24px"></div>
+    <label for="password">Password</label>
+    <input id="password" type="password" value="hunter2-secret">
+    <label for="country">Country</label>
+    <select id="country">
+      <option value="us">United States</option>
+      <option value="ca">Canada</option>
+      <option value="mx">Mexico</option>
+    </select>
+    <label><input id="subscribe" type="checkbox"> Subscribe</label>
+    <label class="fake-check"><input id="terms" type="checkbox"><span>Accept terms</span></label>
+    <button id="toggle" type="button" aria-pressed="false">Mute</button>
+  </section>
+
+  <section>
+    <div id="scroller" aria-label="Scroll box"><div>Long content inside a scrolling box.</div></div>
+  </section>
+
+  <section>
+    <div id="shadow-host"></div>
+  </section>
+
+  <section>
+    <iframe id="same-origin-frame" src="frame.html" width="420" height="120" title="Inner frame"></iframe>
+  </section>
+
+  <div id="tall">Tall content so the page can scroll.</div>
+  <button id="bottom-button" type="button">Bottom button</button>
+
+  <script>
+    function setStatus(text) { document.getElementById('status').textContent = text; }
+    document.getElementById('hello-button').addEventListener('click', (e) => {
+      setStatus(`hello clicked trusted=${e.isTrusted} x=${Math.round(e.clientX)}`);
+    });
+    document.getElementById('covered-button').addEventListener('click', () => setStatus('covered clicked'));
+    document.getElementById('bottom-button').addEventListener('click', () => setStatus('bottom clicked'));
+    document.getElementById('name').addEventListener('input', (e) => {
+      document.getElementById('echo').textContent = `name=${e.target.value}`;
+    });
+    document.getElementById('country').addEventListener('change', (e) => setStatus(`country=${e.target.value}`));
+    document.getElementById('subscribe').addEventListener('change', (e) => setStatus(`subscribe=${e.target.checked}`));
+    document.getElementById('terms').addEventListener('change', (e) => setStatus(`terms=${e.target.checked}`));
+    document.getElementById('toggle').addEventListener('click', (e) => {
+      const on = e.currentTarget.getAttribute('aria-pressed') !== 'true';
+      e.currentTarget.setAttribute('aria-pressed', String(on));
+      setStatus(`muted=${on}`);
+    });
+    const root = document.getElementById('shadow-host').attachShadow({ mode: 'open' });
+    root.innerHTML = '<button id="shadow-button" type="button">Shadow action</button>';
+    root.getElementById('shadow-button').addEventListener('click', () => setStatus('shadow clicked'));
+  </script>
+</body>
+</html>

@@ -56,9 +56,19 @@ public enum LocalClickModelFiles {
         guard let fp = fingerprint(url(for: file, in: dir)) else { return }
         var map = readMarker(in: dir)
         map[file.name] = MarkerEntry(sha256: file.sha256, size: fp.size, modified: fp.modified)
+        writeMarker(map, in: dir)
+    }
+
+    private static func writeMarker(_ map: [String: MarkerEntry], in dir: URL) {
         if let data = try? JSONEncoder().encode(map) {
             try? data.write(to: dir.appendingPathComponent(markerName), options: [.atomic])
         }
+    }
+
+    static func forgetVerified(_ file: LocalClickModelInfo.File, in dir: URL = directory()) {
+        var map = readMarker(in: dir)
+        guard map.removeValue(forKey: file.name) != nil else { return }
+        writeMarker(map, in: dir)
     }
 
     /// True when the file is present and was verified, and has not changed since.
@@ -70,12 +80,72 @@ public enum LocalClickModelFiles {
         return entry.sha256 == file.sha256 && entry.size == fp.size && entry.modified == fp.modified
     }
 
-    /// Paths for llama-server when both files are installed and verified.
+    /// Paths for llama-server when the weights and the vision-only projector are installed and verified.
+    /// Only the vision-only projector is ever loaded.
     public static func installedPaths(in dir: URL = directory()) -> (weights: URL, projector: URL)? {
-        guard isVerified(LocalClickModelInfo.weights, in: dir), isVerified(LocalClickModelInfo.projector, in: dir) else {
+        guard isVerified(LocalClickModelInfo.weights, in: dir), isVerified(LocalClickModelInfo.visionProjector, in: dir) else {
             return nil
         }
-        return (url(for: LocalClickModelInfo.weights, in: dir), url(for: LocalClickModelInfo.projector, in: dir))
+        return (url(for: LocalClickModelInfo.weights, in: dir), url(for: LocalClickModelInfo.visionProjector, in: dir))
+    }
+
+    /// An install from before the vision-only projector: the weights and Kareem's original projector are
+    /// there, the vision-only copy is not yet. It is made once, on the next launch.
+    public static func needsVisionStrip(in dir: URL = directory()) -> Bool {
+        isVerified(LocalClickModelInfo.weights, in: dir)
+            && !isVerified(LocalClickModelInfo.visionProjector, in: dir)
+            && FileManager.default.fileExists(atPath: url(for: LocalClickModelInfo.projector, in: dir).path)
+    }
+
+    /// Makes the vision-only projector from the original: checks the original against its pinned SHA-256,
+    /// writes the copy under a temporary name, checks the copy against its own pinned SHA-256, moves it into
+    /// place, and only then deletes the original. Interrupted at any point, the original stays (or the copy
+    /// is already checked), so the next attempt starts over safely.
+    public static func makeVisionProjector(
+        in dir: URL = directory(),
+        original: LocalClickModelInfo.File = LocalClickModelInfo.projector,
+        vision: LocalClickModelInfo.File = LocalClickModelInfo.visionProjector
+    ) throws {
+        let fm = FileManager.default
+        let source = url(for: original, in: dir)
+        let dest = url(for: vision, in: dir)
+        let partial = dir.appendingPathComponent(vision.name + ".partial")
+        try? fm.removeItem(at: partial)
+        if isVerified(vision, in: dir) {
+            removeOriginalProjector(in: dir, original: original)
+            return
+        }
+        guard fm.fileExists(atPath: source.path) else {
+            throw VisionProjectorStrip.StripError(message: "The projector to strip is missing.")
+        }
+        if !isVerified(original, in: dir) {
+            guard (try? sha256Hex(of: source)) == original.sha256 else {
+                try? fm.removeItem(at: source)
+                forgetVerified(original, in: dir)
+                throw VisionProjectorStrip.StripError(message: "\(original.name) did not match its SHA-256. Removed it; install again.")
+            }
+            recordVerified(original, in: dir)
+        }
+        do {
+            try VisionProjectorStrip.write(from: source, to: partial)
+            let attrs = try fm.attributesOfItem(atPath: partial.path)
+            let size = (attrs[.size] as? NSNumber)?.int64Value ?? -1
+            guard size == vision.size, try sha256Hex(of: partial) == vision.sha256 else {
+                throw VisionProjectorStrip.StripError(message: "The vision-only projector did not match its SHA-256.")
+            }
+            try? fm.removeItem(at: dest)
+            try fm.moveItem(at: partial, to: dest)
+            recordVerified(vision, in: dir)
+        } catch {
+            try? fm.removeItem(at: partial)
+            throw error
+        }
+        removeOriginalProjector(in: dir, original: original)
+    }
+
+    private static func removeOriginalProjector(in dir: URL, original: LocalClickModelInfo.File) {
+        try? FileManager.default.removeItem(at: url(for: original, in: dir))
+        forgetVerified(original, in: dir)
     }
 
     /// A copy of the file already downloaded by the Hugging Face tools, if there is one. Their cache keeps
@@ -137,6 +207,35 @@ public final class LocalClickModelStore: ObservableObject {
 
     private init() {
         phase = LocalClickModelFiles.installedPaths() != nil ? .installed : .notInstalled
+        if LocalClickModelFiles.needsVisionStrip() {
+            prepareVisionProjector()
+        }
+    }
+
+    /// Installs from before the vision-only projector: make it once, in the background (a second or two).
+    private func prepareVisionProjector() {
+        guard task == nil else { return }
+        phase = .working("Preparing the model…", fraction: nil)
+        task = Task { [weak self] in
+            let result: Result<Void, Error> = await Task.detached(priority: .utility) {
+                do {
+                    try LocalClickModelFiles.makeVisionProjector()
+                    return .success(())
+                } catch {
+                    return .failure(error)
+                }
+            }.value
+            guard let self else { return }
+            self.task = nil
+            switch result {
+            case .success:
+                self.phase = LocalClickModelFiles.installedPaths() != nil ? .installed : .notInstalled
+                AppState.shared.appendLog("Local click model: now loads only its vision part (less memory)")
+            case .failure(let error):
+                self.phase = .failed(LocalClickModelInstaller.describe(error))
+                AppState.shared.appendLog("Local click model: \(LocalClickModelInstaller.describe(error))")
+            }
+        }
     }
 
     public var isInstalled: Bool { phase == .installed }
@@ -264,7 +363,12 @@ enum LocalClickModelInstaller {
             let dir = LocalClickModelFiles.directory()
             try fm.createDirectory(at: dir, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
             let files = try await expectedFiles()
-            let missing = files.filter { !LocalClickModelFiles.isVerified($0, in: dir) }
+            let visionReady = LocalClickModelFiles.isVerified(LocalClickModelInfo.visionProjector, in: dir)
+            let missing = files.filter { file in
+                // The original projector is not kept once its vision-only copy is checked.
+                if file.name == LocalClickModelInfo.projector.name && visionReady { return false }
+                return !LocalClickModelFiles.isVerified(file, in: dir)
+            }
             let missingBytes = missing.reduce(Int64(0)) { $0 + $1.size }
             if let free = try? dir.resourceValues(forKeys: [.volumeAvailableCapacityForImportantUsageKey])
                 .volumeAvailableCapacityForImportantUsage,
@@ -304,6 +408,11 @@ enum LocalClickModelInstaller {
                 try fm.moveItem(at: partial, to: dest)
                 LocalClickModelFiles.recordVerified(file, in: dir)
                 doneBytes += file.size
+            }
+            if !LocalClickModelFiles.isVerified(LocalClickModelInfo.visionProjector, in: dir) {
+                try Task.checkCancellation()
+                report("Preparing the model…", 1)
+                try LocalClickModelFiles.makeVisionProjector(in: dir)
             }
             await fetchNotices(into: dir)
             guard LocalClickModelFiles.installedPaths(in: dir) != nil else {

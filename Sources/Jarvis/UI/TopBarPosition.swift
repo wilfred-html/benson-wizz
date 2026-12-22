@@ -82,16 +82,6 @@ public struct TopBarPositions: Equatable, Sendable, Codable {
         fallback == .topCenter && byDisplay.values.allSatisfy { $0 == .topCenter }
     }
 
-    /// Short state for Settings: "Top center", "Top left", "Moved", "Moved on 2 displays".
-    public func summary(forDisplay key: String?) -> String {
-        if isTopCenterEverywhere { return TopBarSpot.topCenter.displayName }
-        let movedDisplays = byDisplay.values.filter { $0 != .topCenter }.count
-        if fallback == .topCenter, movedDisplays > 1 {
-            return "Moved on \(movedDisplays) displays"
-        }
-        return spot(forDisplay: key).displayName
-    }
-
     /// One line for diagnostics.
     public var diagnosticsSummary: String {
         let moved = byDisplay.values.filter { $0 != .topCenter }.count

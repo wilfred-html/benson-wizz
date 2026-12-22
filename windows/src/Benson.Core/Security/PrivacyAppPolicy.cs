@@ -4,106 +4,17 @@ namespace Benson.Core.Security;
 
 /// <summary>
 /// Shared Privacy Shield app-matching policy used across UI Automation, ScreenVision, OCR, and SafetyGate.
-/// Covers Windows security/credential dialogs, own process, and password managers / private messengers.
+/// Covers Windows and Linux security/credential prompts, own process, and password managers, private
+/// messengers, keyrings and crypto wallets. The lists come from <c>resources/Shared/privacy-apps.json</c>
+/// (see <see cref="PrivacyAppList"/>), the same file the macOS app loads.
 /// </summary>
 public static class PrivacyAppPolicy
 {
-    public static readonly string[] SystemSecurityProcessNames =
-    [
-        "consent",
-        "credentialuibroker",
-        "lockapp",
-        "logonui",
-        "winlogon",
-        "sechealthui",
-        "securityhealthsystray",
-        "securityhealthservice",
-        "smartscreen",
-        "pickerhost",
-        "windows security",
-        "useraccountcontrolsettings",
-        "bioenrollmenthost",
-        "lsass",
-        "lsaiso",
-        "regedit",
-        "taskmgr",
-        "mmc",
-        // Linux authentication and keyring prompts
-        "gcr-prompter",
-        "gcr4-ssh-askpass",
-        "polkit-gnome-authentication-agent-1",
-        "polkit-kde-authentication-agent-1",
-        "polkit-mate-authentication-agent-1",
-        "lxpolkit",
-        "xfce-polkit",
-        "pinentry",
-        "pinentry-gnome3",
-        "pinentry-gtk-2",
-        "pinentry-qt",
-        "ksshaskpass",
-        "ssh-askpass"
-    ];
+    /// <summary>Windows and Linux security prompts that are never read or driven, even with Privacy Shield off.</summary>
+    public static readonly string[] SystemSecurityProcessNames = [.. PrivacyAppList.Active.SystemPrompts];
 
-    public static readonly string[] SensitiveProcessOrBundlePrefixes =
-    [
-        // Windows system security
-        "consent",
-        "credentialuibroker",
-        "lockapp",
-        "logonui",
-        "winlogon",
-        "sechealthui",
-        "smartscreen",
-        "securityhealthsystray",
-        // Password managers & private apps
-        "1password",
-        "1password7",
-        "1password8",
-        "onepassword",
-        "bitwarden",
-        "keepass",
-        "keepass2",
-        "keepassxc",
-        "dashlane",
-        "lastpass",
-        "protonpass",
-        "proton pass",
-        "protonmail",
-        "proton mail",
-        "tutanota",
-        "tuta",
-        "enpass",
-        "roboform",
-        "nordpass",
-        "keeper",
-        "keeperpasswordmanager",
-        "icloudpasswords",
-        "authy",
-        "ente_auth",
-        "ente auth",
-        "yubico authenticator",
-        "pwsafe",
-        "passwordsafe",
-        "signal",
-        // Linux keyring managers and Flatpak IDs
-        "seahorse",
-        "org.gnome.seahorse",
-        "kwalletmanager",
-        "kwalletmanager5",
-        "org.kde.kwalletmanager",
-        "org.keepassxc",
-        "com.bitwarden.desktop",
-        // Cross-check macOS bundle IDs for shared test/policy consistency
-        "com.apple.securityagent",
-        "com.apple.localauthentication.uiagent",
-        "com.apple.coreservicesuiagent",
-        "com.apple.passwords",
-        "com.apple.keychainaccess",
-        "com.1password",
-        "com.agilebits.onepassword",
-        "com.bitwarden",
-        "org.whispersystems.signal-desktop"
-    ];
+    /// <summary>The Privacy Shield list: shared entries plus the Windows and Linux sections.</summary>
+    public static readonly string[] SensitiveProcessOrBundlePrefixes = [.. PrivacyAppList.Active.SensitiveApps];
 
     private static readonly int SelfPid = Environment.ProcessId;
     private static readonly string SelfProcessName = ResolveSelfProcessName();
@@ -177,9 +88,12 @@ public static class PrivacyAppPolicy
                 return true;
         }
 
-        return false;
+        // A browser whose front tab shows a bank, payment or password manager site (or a site the user hides) is
+        // hidden like an app for as long as it shows it.
+        return SensitiveSiteGuard.Shared.IsHiding(appName, processOrBundleId);
     }
 
+    /// <summary>The Hidden apps and sites list as a set of lowercase entries (apps and site hosts alike).</summary>
     public static HashSet<string> ParseExcludedAppNames(string? csv)
     {
         var set = new HashSet<string>(StringComparer.OrdinalIgnoreCase);

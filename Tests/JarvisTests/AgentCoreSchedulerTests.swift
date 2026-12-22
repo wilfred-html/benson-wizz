@@ -136,7 +136,7 @@ final class AgentCoreSchedulerTests: XCTestCase {
         // A command that runs later is confirmed now.
         let later = try XCTUnwrap(SafetyGate.evaluateRisk(for: ActionStep(op: "schedule", label: "email Sam", then_command: "email Sam the report", delay_s: 600)))
         XCTAssertFalse(later.hardBlocked)
-        XCTAssertFalse(later.allowSessionRemember)
+        XCTAssertFalse(later.canAlwaysAllow)
         // After web content, even a reminder is asked about, with confirmations off.
         let tainted = try XCTUnwrap(SafetyGate.evaluateRisk(for: ActionStep(op: "schedule", label: "stretch", delay_s: 600), webTainted: true))
         XCTAssertTrue(tainted.ignoresGlobalToggle)

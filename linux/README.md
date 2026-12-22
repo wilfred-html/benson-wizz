@@ -53,8 +53,8 @@ Benson asks during setup whether it may update itself after this. On Wayland it 
 
 ## Features
 
-- **Voice, typing and push to talk:** Earlybird-29M speech recognition is bundled and runs on this computer. The optional Parakeet voice pack (sherpa-onnx, downloaded on request) is more accurate. OpenAI and Groq cloud refine are opt-in. Microphone capture works with PulseAudio and PipeWire.
-- **The agent loop:** the same brain as the Mac and Windows apps (Anthropic, OpenAI, OpenRouter or a custom endpoint), the same SafetyGate confirmations and hard blocks, the same Privacy Shield.
+- **Voice, typing and push to talk:** Earlybird-29M speech recognition is bundled and runs on this computer. The Parakeet voice pack (sherpa-onnx, downloaded on request) is more accurate; it picks English or Multilingual from your language. Microphone capture works with PulseAudio and PipeWire.
+- **The agent loop:** the same brain as the Mac and Windows apps (Anthropic, OpenAI, OpenRouter or a custom endpoint), the same SafetyGate confirmations and hard blocks, the same Privacy Shield (always on; a browser tab on a bank, payment or password manager site, or a site you hide, is treated like a hidden app).
 - **Reading and pressing app controls:** through AT-SPI, the accessibility interface GTK, Qt, LibreOffice, Firefox, Chromium and Electron apps publish. Benson turns on the desktop's accessibility flag so browsers publish their page structure, as a screen reader would.
 - **Clicking and typing:** XTest on X11, with every character typed through your keyboard layout (and characters it lacks typed anyway). In chat apps newlines become Shift + Enter. Typing is blocked in password fields.
 - **The floating top bar:** "Ask Benson", inline typing and steering, the working status with Stop, Pause and Resume, the Undo chip, guide steps and the confirmation card, with reply cards below it. On-screen drawings and the agent cursor need a compositor (every major desktop has one).

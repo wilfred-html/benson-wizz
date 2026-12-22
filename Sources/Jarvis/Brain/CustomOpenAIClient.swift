@@ -620,6 +620,10 @@ public final class CustomOpenAIClient: JarvisLLMClient, @unchecked Sendable {
                     "content": msg.text
                 ])
             } else if let b64 = msg.resolvedImageBase64() {
+                // No `detail`: its default, `auto`, already keeps Benson's screenshots (at most 1280 px wide) at full
+                // size where providers read it. OpenAI sizes `auto` like `original` or `high`, depending on the model,
+                // and Gemini 3 and 4 default to the 1,120 tokens of `high` (checked December 2026). Open-weight hosts
+                // (vLLM, SGLang) and local servers ignore the field.
                 let parts: [[String: Any]] = [
                     ["type": "text", "text": msg.text],
                     [
@@ -655,10 +659,11 @@ public final class CustomOpenAIClient: JarvisLLMClient, @unchecked Sendable {
             toolChoice = "auto"
         }
 
+        let reasoningEnabled = payload.reasoningEffort != .lowest
         var body: [String: Any] = [
             "model": payload.modelID,
             "messages": apiMessages,
-            "max_tokens": (payload.reasoningEffort == .high || payload.reasoningEffort == .max) ? 4096 : 2048,
+            "max_tokens": reasoningEnabled ? 4096 : 2048,
             "tools": [
                 [
                     "type": "function",
@@ -679,6 +684,9 @@ public final class CustomOpenAIClient: JarvisLLMClient, @unchecked Sendable {
         }
         if includeThinkingToggle && payload.reasoningEffort == .lowest && ModelCoordinateSpace.supportsThinkingToggle(modelID: payload.modelID) {
             body["chat_template_kwargs"] = ["enable_thinking": false]
+        }
+        if let provider = payload.openRouterRouting.providerObject(endpointURL: endpointURL) {
+            body["provider"] = provider
         }
         return body
     }

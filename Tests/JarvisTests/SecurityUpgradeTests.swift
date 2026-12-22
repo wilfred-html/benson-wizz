@@ -181,7 +181,7 @@ final class SecurityUpgradeTests: XCTestCase {
             )
         )
         XCTAssertFalse(withFollowUp.hardBlocked)
-        XCTAssertFalse(withFollowUp.allowSessionRemember)
+        XCTAssertFalse(withFollowUp.canAlwaysAllow)
 
         // Passive watcher in a web-tainted session requires confirmation.
         let taintedWatch = try XCTUnwrap(
@@ -191,7 +191,7 @@ final class SecurityUpgradeTests: XCTestCase {
             )
         )
         XCTAssertFalse(taintedWatch.hardBlocked)
-        XCTAssertFalse(taintedWatch.allowSessionRemember)
+        XCTAssertFalse(taintedWatch.canAlwaysAllow)
 
         // Risky condition requires confirmation; credential reference is hard-blocked.
         XCTAssertNotNil(
@@ -301,7 +301,7 @@ final class SecurityUpgradeTests: XCTestCase {
                 SafetyGate.evaluateRisk(for: makeStep(op: "hotkey", keys: chord), frontmostApp: "Terminal", webTainted: true),
                 "Expected tainted terminal gate for \(chord)"
             )
-            XCTAssertFalse(risk.allowSessionRemember)
+            XCTAssertFalse(risk.canAlwaysAllow)
             XCTAssertNil(
                 SafetyGate.evaluateRisk(for: makeStep(op: "hotkey", keys: chord), frontmostApp: "Terminal", webTainted: false),
                 "Did not expect untainted terminal gate for \(chord)"
@@ -333,7 +333,7 @@ final class SecurityUpgradeTests: XCTestCase {
         ] {
             let risk = SafetyGate.evaluateRisk(for: makeStep(op: "applescript", script: riskyScript))
             XCTAssertNotNil(risk, "Expected AppleScript gate for \(riskyScript)")
-            XCTAssertEqual(risk?.allowSessionRemember, false)
+            XCTAssertEqual(risk?.canAlwaysAllow, false)
         }
         XCTAssertNil(
             SafetyGate.evaluateRisk(for: makeStep(op: "applescript", script: "tell application \"Music\" to playpause"))

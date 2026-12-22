@@ -41,6 +41,8 @@ public final class SystemAudioLoopback: @unchecked Sendable {
         var validCount: Int = 0
         var latestRMS: Float = 0
         var lastWriteTime: CFAbsoluteTime = 0
+        /// Any sound since the tap started. A tap without the permission delivers silence.
+        var hasCarriedSound = false
 
         mutating func write(_ src: UnsafePointer<Float>, count: Int) {
             guard count > 0 else { return }
@@ -74,6 +76,7 @@ public final class SystemAudioLoopback: @unchecked Sendable {
             var sumSq: Float = 0
             vDSP_svesq(effectiveSrc, 1, &sumSq, vDSP_Length(effectiveCount))
             latestRMS = sqrtf(max(0, sumSq / Float(effectiveCount)))
+            if latestRMS > 0.0005 { hasCarriedSound = true }
             lastWriteTime = CFAbsoluteTimeGetCurrent()
         }
 
@@ -82,6 +85,7 @@ public final class SystemAudioLoopback: @unchecked Sendable {
             validCount = 0
             latestRMS = 0
             lastWriteTime = 0
+            hasCarriedSound = false
         }
     }
 
@@ -319,6 +323,9 @@ public final class SystemAudioLoopback: @unchecked Sendable {
         }
         return (samples, sqrtf(max(0, sumSq / Float(samples.count))))
     }
+
+    /// Whether the tap has carried any sound since it started (false also when macOS refused it the permission).
+    var hasCarriedSound: Bool { ringLock.withLock { $0.hasCarriedSound } }
 
     /// Zero-allocation ~4 ns RMS probe of the most recent far-end write (returns `0` when idle or stale).
     internal func latestRMSIfFresh() -> Float {

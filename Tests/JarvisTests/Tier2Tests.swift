@@ -192,17 +192,16 @@ final class Tier2Tests: XCTestCase {
     }
 
     func testOnboardingVoicePackAndAutoPresentRules() {
-        XCTAssertTrue(OnboardingWindowController.needsVoicePack(sttMode: .earlybird, isParakeetInstalled: false, isSileroVADInstalled: true))
-        XCTAssertTrue(OnboardingWindowController.needsVoicePack(sttMode: .earlybird, isParakeetInstalled: true, isSileroVADInstalled: false))
-        XCTAssertFalse(OnboardingWindowController.needsVoicePack(sttMode: .earlybird, isParakeetInstalled: true, isSileroVADInstalled: true))
-        XCTAssertFalse(OnboardingWindowController.needsVoicePack(sttMode: .earlybird, isParakeetInstalled: true, isSileroVADInstalled: false, useSileroVAD: false))
-        XCTAssertTrue(OnboardingWindowController.needsVoicePack(sttMode: .parakeet, isParakeetInstalled: false, isSileroVADInstalled: true))
-        XCTAssertFalse(OnboardingWindowController.needsVoicePack(sttMode: .appleLocal, isParakeetInstalled: false, isSileroVADInstalled: true))
-        XCTAssertTrue(OnboardingWindowController.needsVoicePack(sttMode: .appleLocal, isParakeetInstalled: false, isSileroVADInstalled: false))
-        XCTAssertFalse(OnboardingWindowController.needsVoicePack(sttMode: .appleLocal, isParakeetInstalled: false, isSileroVADInstalled: false, useSileroVAD: false))
-        XCTAssertFalse(OnboardingWindowController.needsVoicePack(sttMode: .groq, isParakeetInstalled: false, isSileroVADInstalled: true))
-        XCTAssertTrue(OnboardingWindowController.needsVoicePack(sttMode: .openAI, isParakeetInstalled: false, isSileroVADInstalled: false))
-        XCTAssertFalse(OnboardingWindowController.needsVoicePack(sttMode: .openAI, isParakeetInstalled: false, isSileroVADInstalled: false, useSileroVAD: false))
+        XCTAssertTrue(OnboardingWindowController.needsVoicePack(sttMode: .earlybird, isParakeetInstalled: false, isSileroVADInstalled: true, usesVoicePack: true))
+        XCTAssertTrue(OnboardingWindowController.needsVoicePack(sttMode: .earlybird, isParakeetInstalled: true, isSileroVADInstalled: false, usesVoicePack: true))
+        XCTAssertFalse(OnboardingWindowController.needsVoicePack(sttMode: .earlybird, isParakeetInstalled: true, isSileroVADInstalled: true, usesVoicePack: true))
+        XCTAssertTrue(OnboardingWindowController.needsVoicePack(sttMode: .parakeet, isParakeetInstalled: false, isSileroVADInstalled: true, usesVoicePack: true))
+        XCTAssertFalse(OnboardingWindowController.needsVoicePack(sttMode: .appleLocal, isParakeetInstalled: false, isSileroVADInstalled: true, usesVoicePack: true))
+        XCTAssertTrue(OnboardingWindowController.needsVoicePack(sttMode: .appleLocal, isParakeetInstalled: false, isSileroVADInstalled: false, usesVoicePack: true))
+        // A language Parakeet does not cover (Japanese): Apple's speech recognition needs no voice pack download,
+        // and speech detection is still needed.
+        XCTAssertFalse(OnboardingWindowController.needsVoicePack(sttMode: .earlybird, isParakeetInstalled: false, isSileroVADInstalled: true, usesVoicePack: false))
+        XCTAssertTrue(OnboardingWindowController.needsVoicePack(sttMode: .earlybird, isParakeetInstalled: false, isSileroVADInstalled: false, usesVoicePack: false))
 
         XCTAssertEqual(OnboardingWindowController.autoPresentStep(hasCompletedOnboarding: false, needsSetup: true, needsVoicePack: true), 0)
         XCTAssertEqual(OnboardingWindowController.autoPresentStep(hasCompletedOnboarding: false, needsSetup: false, needsVoicePack: true), OnboardingStep.voicePack)
@@ -235,8 +234,9 @@ final class Tier2Tests: XCTestCase {
 
     @MainActor
     func testV051ParakeetDefaultDrawingAutoClearPreOpenAndLabelTrim() {
-        XCTAssertEqual(ParakeetLocalSTT.resolveDefaultChoice(savedRaw: "ultra", hasV2Cached: true, hasUltraCached: false, preferredLanguage: "en-US"), .multilingualUltra)
-        XCTAssertEqual(ParakeetLocalSTT.resolveDefaultChoice(savedRaw: nil, hasV2Cached: false, hasUltraCached: true, preferredLanguage: "en-US"), .multilingualUltra)
+        // English speakers get v2: a saved Ultra choice or an Ultra download no longer keeps them on Ultra.
+        XCTAssertEqual(ParakeetLocalSTT.resolveDefaultChoice(savedRaw: "ultra", hasV2Cached: true, hasUltraCached: false, preferredLanguage: "en-US"), .englishV2)
+        XCTAssertEqual(ParakeetLocalSTT.resolveDefaultChoice(savedRaw: nil, hasV2Cached: false, hasUltraCached: true, preferredLanguage: "en-US"), .englishV2)
         XCTAssertEqual(ParakeetLocalSTT.resolveDefaultChoice(savedRaw: nil, hasV2Cached: true, hasUltraCached: true, preferredLanguage: "en-US"), .englishV2)
         XCTAssertEqual(ParakeetLocalSTT.resolveDefaultChoice(savedRaw: nil, hasV2Cached: false, hasUltraCached: false, preferredLanguage: "en-ZA"), .englishV2)
         XCTAssertEqual(ParakeetLocalSTT.resolveDefaultChoice(savedRaw: nil, hasV2Cached: false, hasUltraCached: false, preferredLanguage: "pt-BR"), .multilingualUltra)
@@ -366,15 +366,17 @@ final class Tier2Tests: XCTestCase {
         XCTAssertEqual(kwargs?["enable_thinking"] as? Bool, false)
 
         let click = [ActionStep(op: "click", x: 100, y: 200)]
-        XCTAssertTrue(JarvisOrchestrator.shouldForceObserveNext(
+        // Blind roiUnchanged no longer forces a red-crosshair retry when planDone == true;
+        // settled post-done verification is owned by `startCompletionCheck(...)`.
+        XCTAssertFalse(JarvisOrchestrator.shouldForceObserveNext(
             actions: click, ranHover: false, ranNavigationOrSearch: false, anyActionFailed: false,
             isMultiPartGoal: false, planDone: true, reusedExistingTab: false, turn: 1, maxTurns: 10,
             roiUnchanged: true, canRetryUnchangedClick: true
         ))
-        XCTAssertFalse(JarvisOrchestrator.shouldForceObserveNext(
-            actions: click, ranHover: false, ranNavigationOrSearch: false, anyActionFailed: false,
+        XCTAssertTrue(JarvisOrchestrator.shouldForceObserveNext(
+            actions: click, ranHover: false, ranNavigationOrSearch: false, anyActionFailed: true,
             isMultiPartGoal: false, planDone: true, reusedExistingTab: false, turn: 1, maxTurns: 10,
-            roiUnchanged: true, canRetryUnchangedClick: false
+            roiUnchanged: false, canRetryUnchangedClick: false
         ))
         let clickType = [ActionStep(op: "click", x: 100, y: 200), ActionStep(op: "type_text", text: "hi")]
         XCTAssertFalse(JarvisOrchestrator.shouldForceObserveNext(

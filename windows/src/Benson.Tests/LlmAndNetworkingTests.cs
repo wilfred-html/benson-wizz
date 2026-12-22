@@ -146,12 +146,10 @@ public sealed class LlmAndNetworkingTests
     }
 
     [Test]
-    public void CloudSttClient_WavWrapAndHallucinationFilter()
+    public void CloudSttClient_WavWrapAndWakeCleanup()
     {
         var wav = CloudSttClient.WrapPcm16kMonoInWav(new short[320]);
         Assert.That(wav.Length, Is.EqualTo(44 + 640));
-        Assert.That(CloudSttClient.ParseTranscriptionResponse("""{"text":"Thank you."}"""), Is.Null);
-        Assert.That(CloudSttClient.ParseTranscriptionResponse("""{"text":"open chrome"}"""), Is.EqualTo("open chrome"));
         Assert.That(CloudSttClient.CleanCloudTranscript("Benson, open Chrome", "benson"), Is.EqualTo("open Chrome"));
     }
 

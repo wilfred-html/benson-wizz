@@ -26,7 +26,8 @@ final class StatusPillPolicyTests: XCTestCase {
         XCTAssertEqual(title(.acting, live: "Opening", target: "YouTube"), "Opening YouTube")
         XCTAssertEqual(title(.acting, live: "Opening", target: "Google Chrome"), "Opening Google Chrome")
         XCTAssertEqual(title(.acting, live: "Opening"), "Opening")
-        // Only "Opening" carries a target; other verbs stay one word.
+        XCTAssertEqual(title(.acting, live: "Loaded", target: "morning setup"), "Loaded morning setup")
+        // Only "Opening" and "Loaded" carry a name; other verbs stay one word.
         XCTAssertEqual(title(.acting, live: "Clicking", target: "YouTube"), "Clicking")
         // Anything that is not a short plain name is refused, so transcript or screen text can never leak in.
         XCTAssertEqual(title(.acting, live: "Opening", target: "my bank statement for March 2026 please"), "Opening")

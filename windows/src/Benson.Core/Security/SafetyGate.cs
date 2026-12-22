@@ -16,7 +16,8 @@ public sealed record SafetyOutboundContext(
     bool ConfirmSends = true,
     bool GuardUnrequestedLinks = true,
     IReadOnlySet<string>? SearchResultUrls = null,
-    string BrowserUrl = "")
+    string BrowserUrl = "",
+    bool UserAskedToSubmit = false)
 {
     public static readonly SafetyOutboundContext Default = new();
 }
@@ -38,9 +39,7 @@ public sealed class SafetyGate
     private readonly object _lock = new();
     private TaskCompletionSource<bool>? _confirmationTcs;
     private CancellationTokenSource? _timeoutCts;
-    private SafetyRisk? _pendingRisk;
     private Action<PendingConfirmation?>? _activeSetPending;
-    private readonly HashSet<string> _sessionAllowedKeys = new(StringComparer.Ordinal);
 
     public static readonly string[] HardBlockedCredentialPatterns =
     [
@@ -352,40 +351,15 @@ public sealed class SafetyGate
         "instagram.com/direct"
     ];
 
-    public static string SessionAllowKey(SafetyRisk risk)
+    /// <summary>
+    /// Tells one exact risk from another, so a step the user just allowed is not asked about again when the
+    /// same check runs right before the click, and any other finding is.
+    /// </summary>
+    public static string RiskKey(SafetyRisk risk)
     {
         var payload = risk.FullPayload ?? risk.Preview ?? string.Empty;
         var canonical = $"{(risk.Reason ?? string.Empty).ToLowerInvariant()}|{(risk.Summary ?? string.Empty).ToLowerInvariant()}|{payload}";
         return Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes(canonical))).ToLowerInvariant();
-    }
-
-    public static bool IsSessionAllowable(SafetyRisk risk)
-    {
-        if (risk.HardBlocked || !risk.AllowSessionRemember) return false;
-        var reasonLow = (risk.Reason ?? string.Empty).ToLowerInvariant();
-        return !reasonLow.Contains("shell", StringComparison.Ordinal) &&
-               !reasonLow.Contains("script", StringComparison.Ordinal) &&
-               !reasonLow.Contains("browser script", StringComparison.Ordinal) &&
-               !reasonLow.Contains("web-tainted", StringComparison.Ordinal) &&
-               !reasonLow.Contains("after web content", StringComparison.Ordinal) &&
-               !reasonLow.Contains("after viewing web content", StringComparison.Ordinal);
-    }
-
-    public void ClearSessionAllowlist()
-    {
-        lock (_lock) _sessionAllowedKeys.Clear();
-    }
-
-    public void AllowForSession(SafetyRisk risk)
-    {
-        if (!IsSessionAllowable(risk)) return;
-        lock (_lock) _sessionAllowedKeys.Add(SessionAllowKey(risk));
-    }
-
-    public bool IsAllowedForSession(SafetyRisk risk)
-    {
-        if (!IsSessionAllowable(risk)) return false;
-        lock (_lock) return _sessionAllowedKeys.Contains(SessionAllowKey(risk));
     }
 
     public static SafetyRisk? EvaluateRisk(
@@ -463,7 +437,6 @@ public sealed class SafetyGate
                         "Potentially privileged, shell-bridging, or outbound script",
                         "Run automation script",
                         Truncate(raw, 120),
-                        AllowSessionRemember: false,
                         FullPayload: raw,
                         IgnoresGlobalToggle: webTainted);
                 }
@@ -505,7 +478,6 @@ public sealed class SafetyGate
                         reason,
                         "Watch screen",
                         Truncate(preview, 120),
-                        AllowSessionRemember: !webTainted && string.IsNullOrEmpty(thenCmd) && !riskyCondition,
                         FullPayload: preview,
                         IgnoresGlobalToggle: webTainted);
                 }
@@ -546,7 +518,6 @@ public sealed class SafetyGate
                             : "This command will run later by itself",
                         string.IsNullOrEmpty(later) ? "Schedule a reminder" : $"Schedule: {Truncate(later, 48)}",
                         Truncate(payload, 160),
-                        AllowSessionRemember: false,
                         FullPayload: payload,
                         AutoProceedSeconds: null,
                         IgnoresGlobalToggle: webTainted);
@@ -638,7 +609,7 @@ public sealed class SafetyGate
                 if ((TerminalAndScriptingApps.Contains(normName) || TerminalAndScriptingApps.Contains(appKey) ||
                      TerminalAndScriptingApps.Contains(fileBase)) && webTainted)
                 {
-                    return new SafetyRisk("Opening terminal/scripting app after web content", $"Open {target}", target, AllowSessionRemember: false, IgnoresGlobalToggle: true);
+                    return new SafetyRisk("Opening terminal/scripting app after web content", $"Open {target}", target, IgnoresGlobalToggle: true);
                 }
                 break;
             }
@@ -656,7 +627,7 @@ public sealed class SafetyGate
                 }
                 if (webTainted && (hasEnc || MatchesDangerousShellPattern(norm, pathSepNorm, rawLow) || HasUncOrDoubleSlash(txt) || PrivacyRedactor.ContainsSecret(txt)))
                 {
-                    return new SafetyRisk("Staging shell/sensitive payload to clipboard after web content", "Copy text to clipboard", Truncate(txt, 80), AllowSessionRemember: false, FullPayload: txt, IgnoresGlobalToggle: true);
+                    return new SafetyRisk("Staging shell/sensitive payload to clipboard after web content", "Copy text to clipboard", Truncate(txt, 80), FullPayload: txt, IgnoresGlobalToggle: true);
                 }
                 break;
             }
@@ -681,7 +652,7 @@ public sealed class SafetyGate
                 }
                 if (action.Op == "replace_selection" && webTainted)
                 {
-                    return new SafetyRisk("Replacing selected text after viewing web content requires confirmation", "Replace selected text", Truncate(txt, 80), AllowSessionRemember: false, FullPayload: txt, IgnoresGlobalToggle: true);
+                    return new SafetyRisk("Replacing selected text after viewing web content requires confirmation", "Replace selected text", Truncate(txt, 80), FullPayload: txt, IgnoresGlobalToggle: true);
                 }
                 break;
             }
@@ -694,7 +665,6 @@ public sealed class SafetyGate
                         $"Right-clicking inside {effectiveDisplayApp} in web-tainted session may paste clipboard (QuickEdit)",
                         $"Right-click in {effectiveDisplayApp}",
                         Truncate(action.Label ?? action.Target ?? effectiveDisplayApp, 80),
-                        AllowSessionRemember: false,
                         IgnoresGlobalToggle: true);
                 }
                 break;
@@ -735,20 +705,20 @@ public sealed class SafetyGate
 
                 if (hasShift && hasDelete && (hasCmd || (!hasCtrl && !hasAlt) || isExplorer || isFinder))
                 {
-                    return new SafetyRisk("Irreversible delete / Empty Trash shortcut requires confirmation", $"Press {preview}", preview, AllowSessionRemember: !webTainted);
+                    return new SafetyRisk("Irreversible delete / Empty Trash shortcut requires confirmation", $"Press {preview}", preview);
                 }
                 if ((isFinder && hasCmd && hasDelete) ||
                     (isExplorer && ((hasForwardDelete && !hasCtrl && !hasAlt) || (hasCtrl && keyList.Contains("d")))))
                 {
-                    return new SafetyRisk("Deleting file in Explorer requires confirmation", $"Press {preview} in {effectiveDisplayApp}", preview, AllowSessionRemember: !webTainted);
+                    return new SafetyRisk("Deleting file in Explorer requires confirmation", $"Press {preview} in {effectiveDisplayApp}", preview);
                 }
                 if (webTainted && ((hasAlt && keyList.Contains("f4")) || ((hasCmd || hasCtrl) && keyList.Contains("q"))))
                 {
-                    return new SafetyRisk("Closing application after web content requires confirmation", $"Press {preview}", preview, AllowSessionRemember: false, IgnoresGlobalToggle: true);
+                    return new SafetyRisk("Closing application after web content requires confirmation", $"Press {preview}", preview, IgnoresGlobalToggle: true);
                 }
                 if (webTainted && hasCtrl && hasShift && hasDelete)
                 {
-                    return new SafetyRisk("Clear data / delete shortcut after web content requires confirmation", $"Press {preview}", preview, AllowSessionRemember: false, IgnoresGlobalToggle: true);
+                    return new SafetyRisk("Clear data / delete shortcut after web content requires confirmation", $"Press {preview}", preview, IgnoresGlobalToggle: true);
                 }
                 if (webTainted && (
                         (hasCmd && !hasCtrl && !hasAlt && !hasShift && !hasNonModifier) ||
@@ -756,7 +726,7 @@ public sealed class SafetyGate
                         (hasCtrl && keyList.Any(k => k is "esc" or "escape")) ||
                         (hasAlt && keyList.Contains("space"))))
                 {
-                    return new SafetyRisk("Launching system Run/Search shortcut after web content", $"Press {preview}", preview, AllowSessionRemember: false, IgnoresGlobalToggle: true);
+                    return new SafetyRisk("Launching system Run/Search shortcut after web content", $"Press {preview}", preview, IgnoresGlobalToggle: true);
                 }
                 if (isTerminal && webTainted)
                 {
@@ -765,7 +735,7 @@ public sealed class SafetyGate
                         (hasCtrl && keyList.Any(k => k is "m" or "j")) ||
                         keyList.Any(k => k is "return" or "enter"))
                     {
-                        return new SafetyRisk($"Pasting or executing inside {effectiveDisplayApp} after web content", $"Press {preview} in {effectiveDisplayApp}", preview, AllowSessionRemember: false, IgnoresGlobalToggle: true);
+                        return new SafetyRisk($"Pasting or executing inside {effectiveDisplayApp} after web content", $"Press {preview} in {effectiveDisplayApp}", preview, IgnoresGlobalToggle: true);
                     }
                 }
                 // Return, Enter, Ctrl+Enter, or Cmd+Return after typing in a chat or mail app sends the message:
@@ -802,7 +772,6 @@ public sealed class SafetyGate
                             "Opening a local, private-network, or non-standard-port URL after web content requires explicit confirmation.",
                             $"Open local URL {uri.Host}",
                             Truncate(uri.AbsoluteUri, 100),
-                            AllowSessionRemember: false,
                             FullPayload: uri.AbsoluteUri,
                             AutoProceedSeconds: null,
                             IgnoresGlobalToggle: true);
@@ -817,7 +786,6 @@ public sealed class SafetyGate
                             "Possible URL data exfiltration after web content",
                             $"Open URL on {uri.Host}",
                             Truncate(uri.AbsoluteUri, 100),
-                            AllowSessionRemember: false,
                             FullPayload: uri.AbsoluteUri,
                             AutoProceedSeconds: null,
                             IgnoresGlobalToggle: true);
@@ -836,7 +804,6 @@ public sealed class SafetyGate
                                     : "Link to an unrequested subdomain after web content requires explicit confirmation",
                                 $"Open URL on {uri.Host}",
                                 Truncate(uri.AbsoluteUri, 100),
-                                AllowSessionRemember: false,
                                 FullPayload: uri.AbsoluteUri,
                                 AutoProceedSeconds: null,
                                 IgnoresGlobalToggle: true);
@@ -845,7 +812,6 @@ public sealed class SafetyGate
                             "Link to a site you did not ask for, opened after reading web content.",
                             $"Open {uri.Host}",
                             Truncate(uri.AbsoluteUri, 100),
-                            AllowSessionRemember: false,
                             FullPayload: uri.AbsoluteUri,
                             AutoProceedSeconds: null,
                             IgnoresGlobalToggle: true);
@@ -874,7 +840,6 @@ public sealed class SafetyGate
                             $"Background fetch to unrequested domain ({hostLow}) after web content",
                             $"Fetch {hostLow}",
                             Truncate(uri.AbsoluteUri, 100),
-                            AllowSessionRemember: false,
                             FullPayload: uri.AbsoluteUri,
                             IgnoresGlobalToggle: true);
                     }
@@ -916,7 +881,6 @@ public sealed class SafetyGate
                         "Reading a local file was requested after web or message content",
                         $"Read {Truncate(fileName, 48)}",
                         Truncate(resolved, 160),
-                        AllowSessionRemember: true,
                         FullPayload: resolved,
                         AutoProceedSeconds: null,
                         IgnoresGlobalToggle: true);
@@ -979,9 +943,22 @@ public sealed class SafetyGate
                                 : "Irreversible, privileged, or outbound UI action",
                             $"Click \"{Truncate(trimmed, 40)}\"",
                             trimmed,
-                            AllowSessionRemember: !webTainted,
                             AutoProceedSeconds: null,
                             IgnoresGlobalToggle: webTainted || isGuardedSend);
+                    }
+                    // The button that sends a form on a website: see SubmitPolicy.
+                    if (IsBrowserApp(effectiveDisplayApp) && !effectiveOutbound.UserAskedToSubmit &&
+                        SubmitPolicy.IsFormSubmitButton(low, effectiveOutbound.WindowTitle))
+                    {
+                        string site = TryNormalizeHttpUrl(effectiveOutbound.BrowserUrl.Trim(), out var page) && page is not null
+                            ? $" on {CanonicalHost(page.Host)}"
+                            : string.Empty;
+                        return new SafetyRisk(
+                            "Submits a form on a website",
+                            $"Click \"{Truncate(trimmed, 40)}\"{site}",
+                            trimmed,
+                            AutoProceedSeconds: null,
+                            IgnoresGlobalToggle: webTainted);
                     }
                 }
                 break;
@@ -999,11 +976,11 @@ public sealed class SafetyGate
                     bool matchedShort = trimmed.Length <= 48 && ShortButtonDangerousWords.Any(w => ContainsWholePhrase(w, low));
                     if (matchedUnambiguous || matchedShort)
                     {
-                        return new SafetyRisk("Potentially destructive or outbound menu item", $"Menu \"{Truncate(trimmed, 40)}\"", trimmed, AllowSessionRemember: !webTainted, IgnoresGlobalToggle: webTainted);
+                        return new SafetyRisk("Potentially destructive or outbound menu item", $"Menu \"{Truncate(trimmed, 40)}\"", trimmed, IgnoresGlobalToggle: webTainted);
                     }
                     if (webTainted && WebTaintDestructiveMenuWords.Any(w => ContainsWholePhrase(w, low)))
                     {
-                        return new SafetyRisk("Destructive or outbound menu command requested in web-tainted session", $"Menu \"{Truncate(trimmed, 40)}\"", trimmed, AllowSessionRemember: false, IgnoresGlobalToggle: true);
+                        return new SafetyRisk("Destructive or outbound menu command requested in web-tainted session", $"Menu \"{Truncate(trimmed, 40)}\"", trimmed, IgnoresGlobalToggle: true);
                     }
                 }
                 break;
@@ -1028,7 +1005,6 @@ public sealed class SafetyGate
                             : "Browser script requested in web-tainted session",
                         "Run browser script",
                         Truncate(raw, 100),
-                        AllowSessionRemember: false,
                         FullPayload: raw,
                         IgnoresGlobalToggle: webTainted);
                 }
@@ -1269,8 +1245,7 @@ public sealed class SafetyGate
         return new SafetyRisk(
             reason,
             $"Send in {place}",
-            Truncate(typed, 280),
-            AllowSessionRemember: false,
+            typed,
             FullPayload: $"{trigger}|{typed}",
             AutoProceedSeconds: null,
             IgnoresGlobalToggle: outbound.ConfirmSends || webTainted);
@@ -1624,19 +1599,19 @@ public sealed class SafetyGate
         }
         if (webTainted)
         {
-            return new SafetyRisk("Command requested in web-tainted session (prompt-injection guard)", $"Run {sourceLabel}: {Truncate(trimmed, 60)}", trimmed, AllowSessionRemember: false, IgnoresGlobalToggle: true);
+            return new SafetyRisk("Command requested in web-tainted session (prompt-injection guard)", $"Run {sourceLabel}: {Truncate(trimmed, 60)}", trimmed, IgnoresGlobalToggle: true);
         }
         if (hasEncodedCmd)
         {
-            return new SafetyRisk($"Encoded shell command in {sourceLabel} requires confirmation", $"Run {sourceLabel}: {Truncate(trimmed, 60)}", trimmed, AllowSessionRemember: false);
+            return new SafetyRisk($"Encoded shell command in {sourceLabel} requires confirmation", $"Run {sourceLabel}: {Truncate(trimmed, 60)}", trimmed);
         }
         if (MatchesDangerousShellPattern(norm, pathSepNorm, rawLow) || HasUncOrDoubleSlash(trimmed))
         {
-            return new SafetyRisk($"Potentially destructive, privileged, or data-exfiltrating {sourceLabel}", $"Run {sourceLabel}: {Truncate(trimmed, 60)}", trimmed, AllowSessionRemember: false);
+            return new SafetyRisk($"Potentially destructive, privileged, or data-exfiltrating {sourceLabel}", $"Run {sourceLabel}: {Truncate(trimmed, 60)}", trimmed);
         }
         if (trimmed.IndexOfAny(['|', ';', '&', '>', '<', '$', '`', '%', '[', ']', '\n', '\r']) >= 0)
         {
-            return new SafetyRisk($"Shell metacharacters in {sourceLabel} require confirmation", $"Run {sourceLabel}: {Truncate(trimmed, 60)}", trimmed, AllowSessionRemember: false);
+            return new SafetyRisk($"Shell metacharacters in {sourceLabel} require confirmation", $"Run {sourceLabel}: {Truncate(trimmed, 60)}", trimmed);
         }
         if (requireReadOnlyAllowlist)
         {
@@ -1645,7 +1620,7 @@ public sealed class SafetyGate
             var firstToken = spaceIdx >= 0 ? norm[..spaceIdx] : norm;
             if (hasExtraMeta || !SilentReadOnlyShellBinaries.Contains(firstToken))
             {
-                return new SafetyRisk($"Non-read-only {sourceLabel} command requires confirmation", $"Run {sourceLabel}: {Truncate(trimmed, 60)}", trimmed, AllowSessionRemember: false);
+                return new SafetyRisk($"Non-read-only {sourceLabel} command requires confirmation", $"Run {sourceLabel}: {Truncate(trimmed, 60)}", trimmed);
             }
         }
         return null;
@@ -1661,25 +1636,21 @@ public sealed class SafetyGate
         Action<string> speakPrompt,
         Action stopTts,
         Action<string> log,
-        TimeSpan? timeout = null)
+        TimeSpan? timeout = null,
+        string? spokenPrompt = null)
     {
         if (risk.HardBlocked) return false;
         if (!ShouldAsk(risk, requireVoiceConfirmation)) return true;
-        if (IsAllowedForSession(risk))
-        {
-            log($"SafetyGate: auto-allowed for session ({risk.Summary})");
-            return true;
-        }
 
         resetSttForConfirmation();
         var pending = new PendingConfirmation(
             risk.Summary,
             risk.Reason,
-            risk.Preview,
+            // The gate shortens what it logs. The card shows all of it.
+            risk.FullPayload is { } full && full.StartsWith(risk.Preview, StringComparison.Ordinal) ? full : risk.Preview,
             risk.TargetRect,
-            IsSessionAllowable(risk),
             AutoProceedSeconds: null);
-        // Never auto-confirm on a timer. Production calls (timeout == null) wait until the user explicitly confirms or cancels.
+        // Never auto-confirm on a timer. Production calls (timeout == null) wait until the user allows or denies.
         TaskCompletionSource<bool> tcs;
         CancellationTokenSource timeoutCts;
         TaskCompletionSource<bool>? replacedTcs;
@@ -1688,7 +1659,6 @@ public sealed class SafetyGate
         {
             replacedCts = _timeoutCts;
             replacedTcs = _confirmationTcs;
-            _pendingRisk = risk;
             _activeSetPending = setPending;
             tcs = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
             _confirmationTcs = tcs;
@@ -1701,10 +1671,10 @@ public sealed class SafetyGate
         setPhase(JarvisPhase.Confirming);
         setPending(pending);
         playConfirmCue();
-        speakPrompt($"Please confirm: {risk.Summary}");
+        speakPrompt(spokenPrompt ?? ConfirmCopy.For(pending).Title);
 
         bool approved;
-        using (timeoutCts.Token.Register(() => ResolveIfCurrent(tcs, approved: false, allowSession: false, setPending, stopTts)))
+        using (timeoutCts.Token.Register(() => ResolveIfCurrent(tcs, approved: false, setPending, stopTts)))
         {
             approved = await tcs.Task.ConfigureAwait(false);
         }
@@ -1715,7 +1685,6 @@ public sealed class SafetyGate
             if (ReferenceEquals(_confirmationTcs, tcs))
             {
                 _confirmationTcs = null;
-                _pendingRisk = null;
                 _activeSetPending = null;
                 shouldClearPending = true;
             }
@@ -1729,7 +1698,6 @@ public sealed class SafetyGate
     private void ResolveIfCurrent(
         TaskCompletionSource<bool> expectedTcs,
         bool approved,
-        bool allowSession,
         Action<PendingConfirmation?>? setPending = null,
         Action? stopTts = null)
     {
@@ -1741,9 +1709,6 @@ public sealed class SafetyGate
                 return;
             oldCts = _timeoutCts;
             _timeoutCts = null;
-            if (approved && allowSession && _pendingRisk is not null)
-                AllowForSession(_pendingRisk);
-            _pendingRisk = null;
             clearPending = setPending ?? _activeSetPending;
             _activeSetPending = null;
             _confirmationTcs = null;
@@ -1754,7 +1719,7 @@ public sealed class SafetyGate
         expectedTcs.TrySetResult(approved);
     }
 
-    public void ResolveConfirmation(bool approved, bool allowSession, Action<PendingConfirmation?>? setPending = null, Action? stopTts = null)
+    public void ResolveConfirmation(bool approved, Action<PendingConfirmation?>? setPending = null, Action? stopTts = null)
     {
         TaskCompletionSource<bool>? tcs;
         CancellationTokenSource? oldCts;
@@ -1766,9 +1731,6 @@ public sealed class SafetyGate
                 return;
             oldCts = _timeoutCts;
             _timeoutCts = null;
-            if (approved && allowSession && _pendingRisk is not null)
-                AllowForSession(_pendingRisk);
-            _pendingRisk = null;
             clearPending = setPending ?? _activeSetPending;
             _activeSetPending = null;
             _confirmationTcs = null;

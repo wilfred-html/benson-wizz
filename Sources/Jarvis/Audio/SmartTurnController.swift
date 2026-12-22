@@ -3,13 +3,15 @@ import CryptoKit
 import Foundation
 import os
 
-/// Optional on-device CoreML **Smart Turn v3.2** (BSD-2-Clause, `pipecat-ai/smart-turn-v3` via
-/// `aufklarer/Smart-Turn-v3.2-CoreML`, ~16 MB) prosodic end-of-turn detector:
-/// - Strictly **opt-in / off by default**; zero silent downloads and 0 bytes of audio buffer RAM when disabled.
+/// On-device CoreML **Smart Turn v3.2** (BSD-2-Clause, `pipecat-ai/smart-turn-v3` via
+/// `aufklarer/Smart-Turn-v3.2-CoreML`, ~16 MB) prosodic end-of-turn detector, bundled with the app and always on:
+/// - The model ships in `Resources/SmartTurn/smart_turn.mlmodelc` (pinned revision and SHA-256 below), so there is
+///   nothing to download or switch on.
 /// - Takes the last 8 seconds (128,000 samples) of 16 kHz mono Float32 PCM (front zero-padded, most recent audio last);
 ///   the model embeds waveform normalization and the 80-mel Whisper front-end internally.
 /// - Returns `probability` in `0...1` indicating whether the user finished speaking (`>= 0.5` = complete).
-/// - Fails open (`nil`) whenever disabled, uncached, or loading, falling back seamlessly to Benson's silence timers.
+/// - Only ever lets Benson commit sooner (see `targetSilenceMs(baseMs:probability:partial:)`), and fails open (`nil`)
+///   while loading or if the model is missing, falling back seamlessly to Benson's silence timers.
 public final class SmartTurnController: @unchecked Sendable {
     public static let shared = SmartTurnController()
 
@@ -42,7 +44,7 @@ public final class SmartTurnController: @unchecked Sendable {
     /// When `true`, refuses to install any file whose `expectedFileSHA256s` entry is missing or empty.
     public static let requireVerifiedSHA256 = true
 
-    /// Exact HTTPS download URLs for the 4 Smart Turn v3.2 CoreML bundle files.
+    /// Where the bundled copy came from: the HTTPS URLs of the 4 files at `pinnedRevision`.
     public static var modelFileURLs: [(relativePath: String, url: URL)] {
         modelRelativeFiles.compactMap { rel in
             URL(string: "\(hfRepoBase)/\(rel)").map { (rel, $0) }
@@ -52,7 +54,6 @@ public final class SmartTurnController: @unchecked Sendable {
     private struct RingState: Sendable {
         var enabled: Bool = false
         var isReady: Bool = false
-        var isDownloading: Bool = false
         var ring: [Float] = []
         var writeIndex: Int = 0
         var validCount: Int = 0
@@ -63,23 +64,70 @@ public final class SmartTurnController: @unchecked Sendable {
 
     private init() {}
 
-    public static func cachedModelDirectory() -> URL? {
-        guard let appSupport = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first else {
-            return nil
+    public static let bundledDirectoryName = "SmartTurn"
+    public static let modelDirectoryName = "smart_turn.mlmodelc"
+
+    /// Candidate locations of the bundled model, most specific first.
+    public static func modelDirectoryCandidates() -> [URL] {
+        var candidates: [URL] = []
+        if let resURL = Bundle.main.resourceURL {
+            candidates.append(resURL.appendingPathComponent(bundledDirectoryName, isDirectory: true)
+                .appendingPathComponent(modelDirectoryName, isDirectory: true))
         }
-        return appSupport
+        candidates.append(
+            Bundle.main.bundleURL
+                .appendingPathComponent("Contents/Resources", isDirectory: true)
+                .appendingPathComponent(bundledDirectoryName, isDirectory: true)
+                .appendingPathComponent(modelDirectoryName, isDirectory: true)
+        )
+        #if DEBUG
+        candidates.append(repoModelDirectory)
+        #endif
+        return candidates
+    }
+
+    #if DEBUG
+    /// Repo `Resources/SmartTurn/smart_turn.mlmodelc`, derived from this source file (`swift test` and debug runs).
+    public static var repoModelDirectory: URL {
+        URL(fileURLWithPath: #filePath)
+            .deletingLastPathComponent() // Audio
+            .deletingLastPathComponent() // Jarvis
+            .deletingLastPathComponent() // Sources
+            .deletingLastPathComponent() // repo root
+            .appendingPathComponent("Resources", isDirectory: true)
+            .appendingPathComponent(bundledDirectoryName, isDirectory: true)
+            .appendingPathComponent(modelDirectoryName, isDirectory: true)
+    }
+    #endif
+
+    private static func hasModelFiles(at dir: URL) -> Bool {
+        let fm = FileManager.default
+        return fm.fileExists(atPath: dir.appendingPathComponent("coremldata.bin").path)
+            && fm.fileExists(atPath: dir.appendingPathComponent("weights/weight.bin").path)
+    }
+
+    /// The bundled model, or nil in a build that left it out.
+    public static func modelURL() -> URL? {
+        modelDirectoryCandidates().first(where: hasModelFiles(at:))
+    }
+
+    public static func isModelAvailable() -> Bool {
+        modelURL() != nil
+    }
+
+    /// The folder earlier versions downloaded the model into, before it was bundled.
+    public static func legacyDownloadDirectory() -> URL? {
+        FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first?
             .appendingPathComponent("Benson", isDirectory: true)
             .appendingPathComponent("Models", isDirectory: true)
             .appendingPathComponent("SmartTurn-v3.2", isDirectory: true)
-            .appendingPathComponent("smart_turn.mlmodelc", isDirectory: true)
     }
 
-    public static func isModelCachedOnDisk() -> Bool {
-        guard let dir = cachedModelDirectory() else { return false }
-        let fm = FileManager.default
-        let meta = dir.appendingPathComponent("coremldata.bin").path
-        let weights = dir.appendingPathComponent("weights/weight.bin").path
-        return fm.fileExists(atPath: meta) && fm.fileExists(atPath: weights)
+    /// Deletes the copy earlier versions downloaded (about 16 MB) once the bundled one is in place.
+    public static func removeLegacyDownloadIfBundled() {
+        guard isModelAvailable(), let dir = legacyDownloadDirectory(),
+              FileManager.default.fileExists(atPath: dir.path) else { return }
+        try? FileManager.default.removeItem(at: dir)
     }
 
     public var isReadyForInference: Bool {
@@ -103,7 +151,7 @@ public final class SmartTurnController: @unchecked Sendable {
             }
         }
         if enabled {
-            warmLoadIfCached()
+            warmLoadIfAvailable()
         } else {
             Task.detached(priority: .utility) { [weak self] in
                 await self?.worker.unload()
@@ -179,9 +227,9 @@ public final class SmartTurnController: @unchecked Sendable {
         }
     }
 
-    public func warmLoadIfCached() {
+    public func warmLoadIfAvailable() {
         let shouldLoad = ringState.withLock { $0.enabled && !$0.isReady }
-        guard shouldLoad, let modelURL = Self.cachedModelDirectory(), Self.isModelCachedOnDisk() else {
+        guard shouldLoad, let modelURL = Self.modelURL() else {
             return
         }
         Task.detached(priority: .utility) { [weak self] in
@@ -204,60 +252,8 @@ public final class SmartTurnController: @unchecked Sendable {
                 await self.worker.unload()
             }
             await MainActor.run {
-                AppState.shared.isSmartTurnInstalled = Self.isModelCachedOnDisk()
                 AppState.shared.isSmartTurnLoaded = stillEnabled
             }
-        }
-    }
-
-    /// Explicit 1-click user download (~16 MB) with atomic staging and CoreML load verification.
-    public func downloadAndLoad() {
-        let shouldStart: Bool = ringState.withLock { s in
-            guard !s.isDownloading else { return false }
-            s.isDownloading = true
-            return true
-        }
-        guard shouldStart else { return }
-        Task { @MainActor in
-            AppState.shared.isSmartTurnDownloading = true
-            AppState.shared.smartTurnStatusNote = "Downloading Smart Turn (~16 MB)…"
-        }
-        Task.detached(priority: .userInitiated) { [weak self] in
-            guard let self else { return }
-            let errorMessage: String?
-            do {
-                try await Self.downloadModelBundle()
-                errorMessage = nil
-            } catch {
-                errorMessage = error.localizedDescription
-            }
-            let installed = Self.isModelCachedOnDisk()
-            self.ringState.withLock { $0.isDownloading = false }
-            await MainActor.run {
-                AppState.shared.isSmartTurnDownloading = false
-                AppState.shared.isSmartTurnInstalled = installed
-                if let errorMessage {
-                    AppState.shared.smartTurnStatusNote = "Download failed: \(errorMessage)"
-                } else {
-                    AppState.shared.smartTurnStatusNote = ""
-                    AppState.shared.useSmartTurn = true
-                }
-            }
-            if installed && errorMessage == nil {
-                self.setEnabled(true)
-            }
-        }
-    }
-
-    public func removeCachedModel() {
-        setEnabled(false)
-        if let dir = Self.cachedModelDirectory()?.deletingLastPathComponent() {
-            try? FileManager.default.removeItem(at: dir)
-        }
-        Task { @MainActor in
-            AppState.shared.isSmartTurnInstalled = false
-            AppState.shared.isSmartTurnLoaded = false
-            AppState.shared.smartTurnStatusNote = ""
         }
     }
 
@@ -287,10 +283,38 @@ public final class SmartTurnController: @unchecked Sendable {
         return window
     }
 
+    // MARK: - Endpoint policy (shared by the live voice loop and the measurement tests)
+
+    /// Smart Turn only judges utterances of at least this many words. Under it the model has about a
+    /// second of speech in its 8 s window and often reads a finished short question ("what is this",
+    /// "translate this") as unfinished, so the text timing decides alone.
+    public static let minimumWordsToJudge = 5
+
+    /// Whether Smart Turn's verdict counts for this partial transcript: at least `minimumWordsToJudge`
+    /// words, and not ending in a connector word ("to", "the", "and", ...), where the speaker is
+    /// mid-thought and the text timing's long hold always stands.
+    public static func judges(partial: String) -> Bool {
+        partial.split(whereSeparator: { $0.isWhitespace }).count >= minimumWordsToJudge
+            && !WakeAndSTTManager.hasTrailingContinuationWord(partial)
+            // A comma or a correction opener: the speaker usually goes on, whatever the prosody says.
+            && !VoiceEndpointPolicy.endsOnMidThoughtPause(partial)
+    }
+
+    /// The silence to wait for once Smart Turn has judged the current pause. A confident "finished"
+    /// shortens the wait; nothing here ever lengthens it. On the voice regression corpus a low verdict
+    /// came on about one finished command in ten and made each wait about 0.6 s longer, while the
+    /// mid-sentence cuts it prevented were few, so waiting longer is left to the text timing alone.
+    public static func targetSilenceMs(baseMs: Int, probability: Float, partial: String) -> Int {
+        guard judges(partial: partial) else { return baseMs }
+        let adjusted = Int(adjustedSilenceMs(baseMs: Double(baseMs), probability: probability).rounded())
+        return min(baseMs, adjusted)
+    }
+
     /// Maps a Smart Turn end-of-turn probability onto an adjusted silence endpoint threshold (ms).
     /// - High confidence finished (`>= 0.72`): fires quickly (`160 ms`) without waiting out the full timer.
     /// - Moderately finished (`>= 0.50`): trims the wait (`min(baseMs, 260 ms)`).
     /// - Clearly mid-thought (`< 0.30`): extends gracefully (`max(baseMs, 1100 ms)`, capped at `2200 ms`).
+    /// The live loop goes through `targetSilenceMs(baseMs:probability:partial:)`, which adds the guards.
     public static func adjustedSilenceMs(baseMs: Double, probability: Float) -> Double {
         if probability >= 0.72 {
             return min(baseMs, 160.0)
@@ -376,95 +400,6 @@ public final class SmartTurnController: @unchecked Sendable {
             )
         }
         return true
-    }
-
-    private final class HTTPSOnlyRedirectDelegate: NSObject, URLSessionTaskDelegate, @unchecked Sendable {
-        func urlSession(
-            _ session: URLSession,
-            task: URLSessionTask,
-            willPerformHTTPRedirection response: HTTPURLResponse,
-            newRequest request: URLRequest,
-            completionHandler: @escaping @Sendable (URLRequest?) -> Void
-        ) {
-            if SmartTurnController.isTrustedDownloadURL(request.url) {
-                completionHandler(request)
-            } else {
-                completionHandler(nil)
-            }
-        }
-    }
-
-    private static func downloadModelBundle() async throws {
-        guard let destModelDir = cachedModelDirectory() else {
-            throw NSError(domain: "SmartTurn", code: 1, userInfo: [NSLocalizedDescriptionKey: "No Application Support directory"])
-        }
-        let parentDir = destModelDir.deletingLastPathComponent()
-        let fm = FileManager.default
-        try fm.createDirectory(at: parentDir, withIntermediateDirectories: true)
-
-        let stagingRoot = parentDir.appendingPathComponent(".staging-\(UUID().uuidString)", isDirectory: true)
-        try fm.createDirectory(at: stagingRoot, withIntermediateDirectories: true)
-        defer { try? fm.removeItem(at: stagingRoot) }
-
-        let cfg = URLSessionConfiguration.ephemeral
-        cfg.timeoutIntervalForRequest = 30
-        cfg.timeoutIntervalForResource = 180
-        let delegate = HTTPSOnlyRedirectDelegate()
-        let session = URLSession(configuration: cfg, delegate: delegate, delegateQueue: nil)
-        defer { session.invalidateAndCancel() }
-
-        var totalBytes = 0
-        var unpinnedCount = 0
-        for rel in modelRelativeFiles {
-            guard let url = URL(string: "\(hfRepoBase)/\(rel)"),
-                  isTrustedDownloadURL(url) else {
-                throw NSError(domain: "SmartTurn", code: 2, userInfo: [NSLocalizedDescriptionKey: "Invalid or untrusted model URL"])
-            }
-            let (tempFile, resp) = try await session.download(from: url)
-            defer { try? fm.removeItem(at: tempFile) }
-            guard let http = resp as? HTTPURLResponse,
-                  (200..<300).contains(http.statusCode),
-                  isTrustedDownloadURL(http.url ?? url) else {
-                let code = (resp as? HTTPURLResponse)?.statusCode ?? 0
-                throw NSError(domain: "SmartTurn", code: 3, userInfo: [NSLocalizedDescriptionKey: "HTTP \(code) downloading \(rel)"])
-            }
-            let attrs = try fm.attributesOfItem(atPath: tempFile.path)
-            let size = (attrs[.size] as? NSNumber)?.intValue ?? 0
-            guard size > 0 else {
-                throw NSError(domain: "SmartTurn", code: 4, userInfo: [NSLocalizedDescriptionKey: "Empty file: \(rel)"])
-            }
-            totalBytes += size
-            guard totalBytes <= 45 * 1024 * 1024 else {
-                throw NSError(domain: "SmartTurn", code: 5, userInfo: [NSLocalizedDescriptionKey: "Unexpected bundle size"])
-            }
-            if try !verifyFileSHA256(at: tempFile, relativePath: rel) {
-                unpinnedCount += 1
-            }
-            let target = stagingRoot.appendingPathComponent(rel)
-            try fm.createDirectory(at: target.deletingLastPathComponent(), withIntermediateDirectories: true)
-            if fm.fileExists(atPath: target.path) {
-                try fm.removeItem(at: target)
-            }
-            try fm.moveItem(at: tempFile, to: target)
-        }
-
-        let stagedModelDir = stagingRoot.appendingPathComponent("smart_turn.mlmodelc", isDirectory: true)
-        // Verify CoreML actually loads the staged bundle before replacing any existing install
-        let testCfg = MLModelConfiguration()
-        testCfg.computeUnits = .cpuOnly
-        _ = try MLModel(contentsOf: stagedModelDir, configuration: testCfg)
-
-        if fm.fileExists(atPath: destModelDir.path) {
-            try fm.removeItem(at: destModelDir)
-        }
-        try fm.moveItem(at: stagedModelDir, to: destModelDir)
-        if unpinnedCount > 0 {
-            let count = unpinnedCount
-            let rev = pinnedRevision
-            await MainActor.run {
-                AppState.shared.appendLog("Smart Turn: installed \(count) file(s) without pinned SHA-256 (revision: \(rev))")
-            }
-        }
     }
 }
 

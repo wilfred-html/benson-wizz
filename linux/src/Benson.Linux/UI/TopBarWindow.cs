@@ -1,7 +1,6 @@
 using System.ComponentModel;
 using Avalonia;
 using Avalonia.Controls;
-using Avalonia.Controls.Shapes;
 using Avalonia.Input;
 using Avalonia.Layout;
 using Avalonia.Media;
@@ -10,19 +9,19 @@ using Benson.Core.Brain;
 using Benson.Core.Models;
 using Benson.Core.Security;
 using Benson.Core.State;
-using Path = Avalonia.Controls.Shapes.Path;
 
 namespace Benson.Linux.UI;
 
 /// <summary>
 /// The one floating bar at the top of the screen, as on Mac and Windows: resting "Ask Benson" bar with
-/// the microphone, inline typing and steering, the working status with Stop, Resume and Dismiss, the
+/// Benson's mark, inline typing and steering, the working status with Stop, Resume and Dismiss, the
 /// Undo chip, guide steps, and the SafetyGate confirmation card. It names the action, never your words.
 /// </summary>
 internal sealed class TopBarWindow : Window
 {
     private const double ReadyWidth = 276;
     private const double TypingWidth = 456;
+    private const double MarkSize = 30;
     private const int MaxHistory = 30;
 
     private static readonly string[] Placeholders =
@@ -40,7 +39,7 @@ internal sealed class TopBarWindow : Window
     private readonly Func<bool> _hasRunningTask;
     private readonly Action _onStop;
     private readonly Action _onUndo;
-    private readonly Action<bool, bool> _onResolveConfirmation;
+    private readonly Action<bool> _onResolveConfirmation;
     private readonly Action _onResume;
     private readonly Action<string> _onSubmit;
     private readonly Action<string> _onSteer;
@@ -51,8 +50,7 @@ internal sealed class TopBarWindow : Window
     private readonly StackPanel _root;
     private readonly Border _readyBar;
     private readonly Border _micButton;
-    private readonly Path _micGlyph;
-    private readonly Path _micSlash;
+    private readonly BensonMarkView _readyMark = new(MarkSize);
     private readonly TextBlock _readyPrompt;
     private readonly Border _hotkeyChip;
     private readonly TextBlock _hotkeyText;
@@ -62,9 +60,7 @@ internal sealed class TopBarWindow : Window
     private readonly Button _send;
 
     private readonly Border _workingBar;
-    private readonly Ellipse _orbCore;
-    private readonly Path _orbRing;
-    private readonly RotateTransform _orbRotate = new();
+    private readonly BensonMarkView _workingMark = new(MarkSize);
     private readonly TextBlock _statusText;
     private readonly Button _resume;
     private readonly Button _stop;
@@ -77,14 +73,12 @@ internal sealed class TopBarWindow : Window
     private readonly TextBlock _guideText;
 
     private readonly Border _confirmCard;
-    private readonly TextBlock _confirmSummary;
-    private readonly TextBlock _confirmReason;
-    private readonly Border _confirmPreviewBorder;
-    private readonly TextBlock _confirmPreview;
-    private readonly Button _confirmSession;
+    private readonly TextBlock _confirmTitle;
+    private readonly TextBlock _confirmMessage;
+    private readonly Border _confirmDetailBox;
+    private readonly TextBlock _confirmDetail;
     private readonly TextBlock _confirmHint;
 
-    private readonly DispatcherTimer _animTimer;
     private readonly DispatcherTimer _hideTimer;
     private readonly List<string> _history = [];
     private int? _historyIndex;
@@ -107,7 +101,7 @@ internal sealed class TopBarWindow : Window
         Func<bool> hasRunningTask,
         Action onStop,
         Action onUndo,
-        Action<bool, bool> onResolveConfirmation,
+        Action<bool> onResolveConfirmation,
         Action onResume,
         Action<string> onSubmit,
         Action<string> onSteer,
@@ -140,25 +134,15 @@ internal sealed class TopBarWindow : Window
         WindowStartupLocation = WindowStartupLocation.Manual;
 
         // Ready bar
-        _micGlyph = new Path
-        {
-            Data = UiKit.Geo("M 6,1 C 6.94,1 7.7,1.76 7.7,2.7 V 5.1 C 7.7,6.04 6.94,6.8 6,6.8 C 5.06,6.8 4.3,6.04 4.3,5.1 V 2.7 C 4.3,1.76 5.06,1 6,1 Z M 2.8,5.2 A 3.2,3.2 0 0 0 9.2,5.2 M 6,8.4 V 10.7 M 4.1,10.7 H 7.9"),
-            Stroke = UiKit.Hex("#9EFFFFFF"),
-            StrokeThickness = 1.1,
-            Width = 12,
-            Height = 12,
-            Stretch = Stretch.None
-        };
-        _micSlash = new Path { Data = UiKit.Geo("M 2,2 L 10,10"), Stroke = UiKit.Hex("#9EFFFFFF"), StrokeThickness = 1.2, Width = 12, Height = 12, IsVisible = false };
         _micButton = new Border
         {
-            Width = 24,
-            Height = 24,
-            CornerRadius = new CornerRadius(12),
-            Background = UiKit.Hex("#14FFFFFF"),
-            Child = new Panel { Children = { _micGlyph, _micSlash }, HorizontalAlignment = HorizontalAlignment.Center, VerticalAlignment = VerticalAlignment.Center },
+            Background = Brushes.Transparent,
+            VerticalAlignment = VerticalAlignment.Center,
+            Child = _readyMark,
             Cursor = new Cursor(StandardCursorType.Hand)
         };
+        _micButton.PointerEntered += (_, _) => UpdateReadyMarkStrength();
+        _micButton.PointerExited += (_, _) => UpdateReadyMarkStrength();
         ToolTip.SetTip(_micButton, "Click to speak to Benson");
         _micButton.PointerPressed += (_, e) =>
         {
@@ -167,7 +151,7 @@ internal sealed class TopBarWindow : Window
             else _onVoiceTap();
         };
         _readyPrompt = UiKit.Text("Ask Benson...", 12.5, UiKit.Muted);
-        _readyPrompt.Margin = new Thickness(10, 0, 0, 0);
+        _readyPrompt.Margin = new Thickness(9, 0, 0, 0);
         _hotkeyText = UiKit.Text(string.Empty, 10.5, UiKit.Muted);
         _hotkeyChip = new Border
         {
@@ -184,6 +168,7 @@ internal sealed class TopBarWindow : Window
         Grid.SetColumn(_hotkeyChip, 2);
         readyGrid.Children.Add(_hotkeyChip);
         _readyBar = Capsule(readyGrid, ReadyWidth, 36);
+        FitMark(_readyBar);
         _readyBar.Cursor = new Cursor(StandardCursorType.Ibeam);
         _readyBar.PointerPressed += (_, e) =>
         {
@@ -218,37 +203,9 @@ internal sealed class TopBarWindow : Window
         typingGrid.Children.Add(_send);
         _typingBar = Capsule(typingGrid, TypingWidth, 46);
 
-        // Working bar with the orb
-        _orbCore = new Ellipse
-        {
-            Width = 14,
-            Height = 14,
-            Fill = new RadialGradientBrush
-            {
-                GradientStops =
-                {
-                    new GradientStop(Color.Parse("#FFCCEEFF"), 0.1),
-                    new GradientStop(Color.Parse("#FF5BC7FF"), 0.55),
-                    new GradientStop(Color.Parse("#FF2A8CFA"), 1.0)
-                }
-            }
-        };
-        _orbRing = new Path
-        {
-            Data = UiKit.Geo("M 13,2 A 11,11 0 0 1 24,13 M 13,24 A 11,11 0 0 1 2,13"),
-            Stroke = UiKit.Hex("#AA5BC7FF"),
-            StrokeThickness = 2,
-            StrokeLineCap = PenLineCap.Round,
-            Width = 26,
-            Height = 26,
-            RenderTransform = _orbRotate,
-            RenderTransformOrigin = new RelativePoint(0.5, 0.5, RelativeUnit.Relative)
-        };
-        var orb = new Panel { Width = 26, Height = 26, Children = { _orbRing, _orbCore } };
-        _orbCore.HorizontalAlignment = HorizontalAlignment.Center;
-        _orbCore.VerticalAlignment = VerticalAlignment.Center;
+        // Working bar
         _statusText = UiKit.Text("Working", 13, UiKit.White, FontWeight.Medium);
-        _statusText.Margin = new Thickness(8, 0, 6, 0);
+        _statusText.Margin = new Thickness(9, 0, 6, 0);
         _statusText.PointerPressed += (_, _) =>
         {
             if (_hasRunningTask() && _state.Phase is JarvisPhase.Thinking or JarvisPhase.Acting) EnterTypingMode();
@@ -257,7 +214,7 @@ internal sealed class TopBarWindow : Window
         _stop = UiKit.Button("Stop", () => _onStop(), destructive: true, tip: "Stop Benson now");
         _dismiss = UiKit.Button("Dismiss", () => _state.DismissErrorPill());
         var workingGrid = new Grid { ColumnDefinitions = new ColumnDefinitions("Auto,*,Auto,Auto,Auto") };
-        workingGrid.Children.Add(orb);
+        workingGrid.Children.Add(_workingMark);
         Grid.SetColumn(_statusText, 1);
         workingGrid.Children.Add(_statusText);
         Grid.SetColumn(_resume, 2);
@@ -270,6 +227,7 @@ internal sealed class TopBarWindow : Window
         _dismiss.Margin = new Thickness(4, 0, 0, 0);
         workingGrid.Children.Add(_dismiss);
         _workingBar = Capsule(workingGrid, ReadyWidth, 40);
+        FitMark(_workingBar);
 
         // Undo chip
         _undoText = UiKit.Text("Undo", 12.5);
@@ -292,29 +250,38 @@ internal sealed class TopBarWindow : Window
         }, ReadyWidth, 38);
 
         // Confirmation card
-        _confirmSummary = UiKit.Text(string.Empty, 13.5, UiKit.White, FontWeight.SemiBold, wrap: true);
-        _confirmReason = UiKit.Text(string.Empty, 12, UiKit.Muted, wrap: true);
-        _confirmPreview = new TextBlock { FontFamily = new FontFamily("monospace"), FontSize = 11.5, Foreground = UiKit.Hex("#E6FFFFFF"), TextWrapping = TextWrapping.Wrap, MaxHeight = 120 };
-        _confirmPreviewBorder = new Border { Background = UiKit.Hex("#14FFFFFF"), CornerRadius = new CornerRadius(6), Padding = new Thickness(8, 6), Child = _confirmPreview };
-        _confirmSession = UiKit.Button("Allow for session", () => Resolve(true, true));
-        _confirmHint = UiKit.Text("Or say \"confirm\" or \"cancel\".", 11, UiKit.Faint);
-        var confirmButtons = new StackPanel
+        _confirmTitle = UiKit.Text(string.Empty, 17, UiKit.White, FontWeight.SemiBold, wrap: true);
+        _confirmMessage = UiKit.Text(string.Empty, 13, UiKit.Hex("#ADFFFFFF"), wrap: true);
+        _confirmMessage.Margin = new Thickness(0, 5, 0, 0);
+        _confirmDetail = new TextBlock { Foreground = UiKit.Hex("#EBFFFFFF"), TextWrapping = TextWrapping.Wrap, Margin = new Thickness(13, 11) };
+        // Long commands scroll, so nothing in them is ever cut off unseen.
+        _confirmDetailBox = new Border
         {
-            Orientation = Orientation.Horizontal,
-            Spacing = 6,
-            HorizontalAlignment = HorizontalAlignment.Right,
-            Children = { UiKit.Button("Cancel", () => Resolve(false, false), destructive: true), _confirmSession, UiKit.Button("Allow once", () => Resolve(true, false), primary: true) }
+            Background = UiKit.Hex("#17FFFFFF"),
+            CornerRadius = new CornerRadius(13),
+            Margin = new Thickness(0, 14, 0, 0),
+            Child = new ScrollViewer { MaxHeight = 104, Content = _confirmDetail }
         };
+        var confirmButtons = ConfirmButtons(
+            ConfirmButton("Deny", "#24FFFFFF", () => _onResolveConfirmation(false)),
+            ConfirmButton("Allow", "#FF0A6EED", () =>
+            {
+                // A click right as the card appears is ignored, so a stray click never approves a risky action.
+                if ((DateTime.UtcNow - _confirmShownAt).TotalMilliseconds >= 300) _onResolveConfirmation(true);
+            }));
+        _confirmHint = UiKit.Text("Or just say \u201Callow\u201D or \u201Cdeny\u201D.", 12, UiKit.Hex("#8CFFFFFF"));
+        _confirmHint.HorizontalAlignment = HorizontalAlignment.Center;
+        _confirmHint.Margin = new Thickness(0, 13, 0, 0);
         _confirmCard = new Border
         {
-            Width = TypingWidth,
-            Background = UiKit.Hex("#F2101114"),
-            BorderBrush = UiKit.AmberBorder,
+            Width = 340,
+            Background = UiKit.Black,
+            BorderBrush = UiKit.Hex("#21FFFFFF"),
             BorderThickness = new Thickness(1),
-            CornerRadius = new CornerRadius(14),
-            Padding = new Thickness(14, 12),
+            CornerRadius = new CornerRadius(26),
+            Padding = new Thickness(19),
             Margin = new Thickness(0, 6, 0, 0),
-            Child = new StackPanel { Spacing = 8, Children = { _confirmSummary, _confirmReason, _confirmPreviewBorder, confirmButtons, _confirmHint } }
+            Child = new StackPanel { Children = { _confirmTitle, _confirmMessage, _confirmDetailBox, confirmButtons, _confirmHint } }
         };
 
         _root = new StackPanel
@@ -326,8 +293,6 @@ internal sealed class TopBarWindow : Window
         };
         Content = _root;
 
-        _animTimer = new DispatcherTimer { Interval = TimeSpan.FromMilliseconds(33) };
-        _animTimer.Tick += (_, _) => _orbRotate.Angle = (_orbRotate.Angle + 4) % 360;
         _hideTimer = new DispatcherTimer { Interval = TimeSpan.FromMilliseconds(220) };
         _hideTimer.Tick += (_, _) =>
         {
@@ -365,6 +330,13 @@ internal sealed class TopBarWindow : Window
         HorizontalAlignment = HorizontalAlignment.Center
     };
 
+    /// <summary>Gives the mark the same gap at the bar's end as above and below it.</summary>
+    private static void FitMark(Border bar)
+    {
+        double gap = (bar.MinHeight - MarkSize) / 2 - bar.BorderThickness.Left;
+        bar.Padding = new Thickness(gap, gap, 8, gap);
+    }
+
     private void OnStateChanged(object? sender, PropertyChangedEventArgs e)
     {
         switch (e.PropertyName)
@@ -398,9 +370,8 @@ internal sealed class TopBarWindow : Window
         Dispatcher.UIThread.Post(() =>
         {
             if (_disposed) return;
-            double l = float.IsFinite(level) ? Math.Clamp(level, 0f, 1f) : 0;
-            _micButton.BorderThickness = new Thickness(l > 0.04 ? 1.5 : 0);
-            _micButton.BorderBrush = UiKit.Accent;
+            _readyMark.SetLevel(level);
+            _workingMark.SetLevel(level);
         });
     }
 
@@ -441,7 +412,6 @@ internal sealed class TopBarWindow : Window
         if (mode == UnifiedBarDisplayMode.Hidden)
         {
             _lastConfirmation = null;
-            SetAnimating(false);
             if (IsVisible && !_hideTimer.IsEnabled) _hideTimer.Start();
             return;
         }
@@ -462,14 +432,13 @@ internal sealed class TopBarWindow : Window
         _workingBar.IsVisible = working && !guide;
         _confirmCard.IsVisible = working && pending is not null;
 
+        var readyLook = (Palette: BensonMark.Palette.Blue, Motion: BensonMark.Motion.Still);
         if (_readyBar.IsVisible)
         {
             bool openMic = mode == UnifiedBarDisplayMode.ReadyOpenMic;
             _readyBar.BorderBrush = openMic ? UiKit.Hex("#4D5BC7FF") : UiKit.Hex("#1FFFFFFF");
             bool off = !_state.IsWakeListeningEnabled || _state.IsListeningPausedForLock;
-            _micSlash.IsVisible = off;
-            _micGlyph.Stroke = openMic ? UiKit.Accent : off ? UiKit.Faint : UiKit.Hex("#9EFFFFFF");
-            _micButton.Background = openMic ? UiKit.Hex("#2E5BC7FF") : UiKit.Hex("#14FFFFFF");
+            readyLook = (off && !openMic ? BensonMark.Palette.Gray : BensonMark.Palette.Blue, openMic ? BensonMark.Motion.Voice : BensonMark.Motion.Still);
             ToolTip.SetTip(_micButton, openMic ? "Listening for follow-ups. Click to stop"
                 : _state.IsListeningPausedForLock ? "Listening paused while locked. Click to listen"
                 : off ? "Voice listening is off. Click to listen" : "Click to speak to Benson");
@@ -490,26 +459,25 @@ internal sealed class TopBarWindow : Window
         if (guide)
             _guideText.Text = $"Step {_guide.StepProgressLabel}";
 
-        bool animate = false;
         if (_workingBar.IsVisible)
         {
             if (pending is not null)
             {
-                _statusText.Text = "Confirm action";
+                _statusText.Text = "Waiting for you";
                 _statusText.Foreground = UiKit.White;
                 _workingBar.BorderBrush = UiKit.AmberBorder;
                 _resume.IsVisible = false;
                 _stop.IsVisible = true;
                 _dismiss.IsVisible = false;
-                _confirmSummary.Text = pending.Summary;
-                _confirmReason.Text = pending.Reason;
-                _confirmReason.IsVisible = !string.IsNullOrWhiteSpace(pending.Reason);
-                _confirmPreview.Text = pending.CommandPreview;
-                _confirmPreviewBorder.IsVisible = !string.IsNullOrWhiteSpace(pending.CommandPreview);
-                _confirmSession.IsVisible = pending.AllowSessionRemember;
+                var copy = ConfirmCopy.For(pending);
+                _confirmTitle.Text = copy.Title;
+                _confirmMessage.Text = copy.Message;
+                _confirmMessage.IsVisible = copy.Message.Length > 0;
+                _confirmDetail.Text = copy.Detail;
+                _confirmDetail.FontFamily = copy.DetailIsCode ? new FontFamily("monospace") : FontFamily.Default;
+                _confirmDetail.FontSize = copy.DetailIsCode ? 12 : 13;
+                _confirmDetailBox.IsVisible = copy.Detail.Length > 0;
                 _confirmHint.IsVisible = _state.RequireVoiceConfirmation;
-                SetOrbColor("#FFFFB340");
-                animate = true;
                 if (!ReferenceEquals(pending, _lastConfirmation))
                 {
                     _lastConfirmation = pending;
@@ -527,35 +495,20 @@ internal sealed class TopBarWindow : Window
                 _stop.IsVisible = !error;
                 _dismiss.IsVisible = error;
                 ToolTip.SetTip(_stop, recording ? "Stop screen recording" : paused ? "Cancel paused task" : "Stop Benson now");
-                SetOrbColor(recording || error ? "#FFFF5C61" : paused ? "#FFFFB340" : phase == JarvisPhase.Listening ? "#FF5BC7FF" : "#FF7AB3FF");
-                animate = !error && !paused;
             }
         }
 
         PlaceAtTop();
         if (!IsVisible && _dodgeDepth == 0) Show();
-        SetAnimating(IsVisible && animate);
+
+        _readyMark.Show(readyLook.Palette, readyLook.Motion);
+        UpdateReadyMarkStrength();
+        var look = BensonMark.Look(pending is null ? phase : JarvisPhase.Confirming, recording && pending is null, error, paused);
+        _workingMark.Show(look.Palette, look.Motion);
+        _workingMark.Strength = paused ? 0.75 : 1;
     }
 
-    private void SetOrbColor(string hex)
-    {
-        var c = Color.Parse(hex);
-        _orbRing.Stroke = new SolidColorBrush(c, 0.8);
-        _orbCore.Fill = new RadialGradientBrush
-        {
-            GradientStops = { new GradientStop(Colors.White, 0.05), new GradientStop(c, 0.6), new GradientStop(Color.FromArgb(255, (byte)(c.R * 0.6), (byte)(c.G * 0.6), (byte)(c.B * 0.8)), 1.0) }
-        };
-    }
-
-    private void SetAnimating(bool on)
-    {
-        if (on && !_animTimer.IsEnabled) _animTimer.Start();
-        else if (!on && _animTimer.IsEnabled)
-        {
-            _animTimer.Stop();
-            _orbRotate.Angle = 0;
-        }
-    }
+    private void UpdateReadyMarkStrength() => _readyMark.Strength = _state.IsSessionAwake || _micButton.IsPointerOver ? 1 : 0.92;
 
     // The window sizes itself to its content, so it is placed again whenever that size changes.
     protected override void OnPropertyChanged(AvaloniaPropertyChangedEventArgs change)
@@ -730,11 +683,31 @@ internal sealed class TopBarWindow : Window
         _onVoiceTap();
     }
 
-    private void Resolve(bool approved, bool allowSession)
+    /// <summary>Buttons side by side, all equally wide.</summary>
+    private static Grid ConfirmButtons(params Button[] buttons)
     {
-        // A click right as the card appears is ignored, so a stray click never approves a risky action.
-        if ((DateTime.UtcNow - _confirmShownAt).TotalMilliseconds < 300) return;
-        _onResolveConfirmation(approved, allowSession);
+        var grid = new Grid { ColumnSpacing = 8, Margin = new Thickness(0, 18, 0, 0) };
+        for (int i = 0; i < buttons.Length; i++)
+        {
+            grid.ColumnDefinitions.Add(new ColumnDefinition(GridLength.Star));
+            Grid.SetColumn(buttons[i], i);
+            grid.Children.Add(buttons[i]);
+        }
+        return grid;
+    }
+
+    private static Button ConfirmButton(string label, string fill, Action onClick)
+    {
+        var button = UiKit.Button(label, onClick);
+        button.Background = UiKit.Hex(fill);
+        button.FontSize = 14;
+        button.FontWeight = FontWeight.SemiBold;
+        button.Height = 38;
+        button.CornerRadius = new CornerRadius(19);
+        button.HorizontalAlignment = HorizontalAlignment.Stretch;
+        button.HorizontalContentAlignment = HorizontalAlignment.Center;
+        button.VerticalContentAlignment = VerticalAlignment.Center;
+        return button;
     }
 
     // ---------------- dodge ----------------
@@ -776,7 +749,6 @@ internal sealed class TopBarWindow : Window
         {
             _hideTimer.Stop();
             _typing = false;
-            SetAnimating(false);
             if (IsVisible) Hide();
         });
     }
@@ -786,7 +758,6 @@ internal sealed class TopBarWindow : Window
         _disposed = true;
         _state.PropertyChanged -= OnStateChanged;
         _state.VoiceMeter.PropertyChanged -= OnVoiceMeter;
-        _animTimer.Stop();
         _hideTimer.Stop();
         try { Close(); } catch { }
     }

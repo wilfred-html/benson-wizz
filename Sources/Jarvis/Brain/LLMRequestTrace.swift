@@ -8,6 +8,12 @@ public struct LLMPerceptionTiming: Codable, Equatable, Sendable {
     public var turn: Int?
     /// Wall clock from the start of this turn's perception to the request being handed to the client.
     public var perceptionMs: Int?
+    /// Accessibility / DOM tree walk time in milliseconds.
+    public var axMs: Int?
+    /// ScreenCaptureKit grab & crop time in milliseconds (excluding OCR redaction).
+    public var scCaptureMs: Int?
+    /// Vision OCR & privacy redaction time in milliseconds.
+    public var ocrRedactMs: Int?
     /// Screenshot capture, as reported by the capture engine (0 when a warm or reused frame was attached).
     public var captureMs: Int?
     /// JPEG encode of the attached screenshot.
@@ -29,6 +35,9 @@ public struct LLMPerceptionTiming: Codable, Equatable, Sendable {
     public init(
         turn: Int? = nil,
         perceptionMs: Int? = nil,
+        axMs: Int? = nil,
+        scCaptureMs: Int? = nil,
+        ocrRedactMs: Int? = nil,
         captureMs: Int? = nil,
         jpegEncodeMs: Int? = nil,
         base64Ms: Int? = nil,
@@ -41,6 +50,9 @@ public struct LLMPerceptionTiming: Codable, Equatable, Sendable {
     ) {
         self.turn = turn
         self.perceptionMs = perceptionMs
+        self.axMs = axMs
+        self.scCaptureMs = scCaptureMs
+        self.ocrRedactMs = ocrRedactMs
         self.captureMs = captureMs
         self.jpegEncodeMs = jpegEncodeMs
         self.base64Ms = base64Ms
@@ -477,6 +489,9 @@ public final class LLMLatencyLog: @unchecked Sendable {
         var parts: [String] = []
         if let p = r.perception {
             var prep: [String] = []
+            if let ax = p.axMs { prep.append("ax \(format(ax))") }
+            if let sc = p.scCaptureMs { prep.append("sc \(format(sc))") }
+            if let ocr = p.ocrRedactMs, ocr > 0 { prep.append("ocr \(format(ocr))") }
             if let c = p.captureMs { prep.append("screenshot \(format(c))") }
             if let e = p.jpegEncodeMs { prep.append("encode \(format(e))") }
             if let reason = p.screenshotSkipped { prep.append("no screenshot: \(reason)") }

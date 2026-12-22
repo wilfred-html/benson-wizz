@@ -80,7 +80,6 @@ enum SettingsActions {
         appState.refreshKeychainStatus()
         appState.isEarlybirdAvailable = EarlybirdLocalSTT.isAvailableOnDisk()
         appState.isSileroVADInstalled = SileroVADController.isModelCachedOnDisk()
-        appState.isSmartTurnInstalled = SmartTurnController.isModelCachedOnDisk()
         appState.isSpeakerModelInstalled = SpeakerVerifierController.isModelCachedOnDisk()
         appState.isSpeakerEnrolled = SpeakerVerifierController.shared.isEnrolled
         appState.speakerEnrollProgress = SpeakerVerifierController.shared.isEnrolled
@@ -134,9 +133,11 @@ enum SettingsActions {
         appState.refreshMemoryUsage()
     }
 
-    /// Whether the Speech Recognition permission matters with the current engine.
+    /// Whether the Speech Recognition permission matters: Apple's speech recognition hears the wake phrase
+    /// (Earlybird is missing), or it transcribes a language the voice pack does not cover.
     static func needsSpeechPermission(_ appState: AppState) -> Bool {
         !appState.isEarlybirdAvailable || !appState.sttMode.usesEarlybirdTriggerWhenAvailable
+            || !SpeechLanguagePlan.current.usesVoicePack
     }
 
     static func requestMicrophone(_ appState: AppState) {
@@ -239,16 +240,6 @@ enum SettingsActions {
 
     static func canTryDemo(_ appState: AppState) -> Bool {
         appState.phase == .sleeping && appState.pendingConfirmation == nil
-    }
-
-    /// Runs a typed command. Returns false when there was nothing to run.
-    @discardableResult
-    static func runCommand(_ text: String) -> Bool {
-        let cmd = text.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !cmd.isEmpty else { return false }
-        dismissFocus()
-        JarvisOrchestrator.shared.handleUserCommand(cmd)
-        return true
     }
 
     // MARK: Voice ID and echo cancellation models

@@ -1,5 +1,3 @@
-using System.Net;
-using System.Net.Http;
 using System.Text;
 using Benson.Core.Audio;
 using Benson.Core.Brain;
@@ -88,121 +86,38 @@ public sealed class SttAccuracyTests
     }
 
     [Test]
-    public void CloudSttClient_VocabularyExtraction_And_PrivacySafeContextPrompt()
+    public void SttMode_PicksItself_AndOldSavedEnginesAreIgnored()
     {
-        const string memory =
-            "IBM NASA API CPU Monday Redacted User sk-ant-api03-1234567890abcdef1234 " +
-            "Kenvero Zephyr Quantum Solaris Meridian Cobalt Aurora Nimbus Horizon Vertex Overflow ExtraWord.";
-
-        var terms = CloudSttClient.ExtractVocabularyStrings("benson", memory, "PowerPoint", maxTerms: 36);
-        Assert.That(terms.Count, Is.LessThanOrEqualTo(36));
-        Assert.That(terms, Does.Contain("Benson"));
-        Assert.That(terms, Does.Contain("bensen"));
-        Assert.That(terms, Does.Contain("PowerPoint"));
-        Assert.That(terms, Does.Contain("Kenvero"));
-        Assert.That(terms, Does.Contain("Vertex"));
-        Assert.That(terms, Does.Contain("GitHub"));
-        Assert.That(terms, Does.Not.Contain("Overflow"));
-        Assert.That(terms, Does.Not.Contain("IBM"));
-        Assert.That(terms, Does.Not.Contain("NASA"));
-        Assert.That(terms, Does.Not.Contain("API"));
-        Assert.That(terms, Does.Not.Contain("CPU"));
-        Assert.That(terms, Does.Not.Contain("Monday"));
-        Assert.That(terms, Does.Not.Contain("Redacted"));
-        Assert.That(terms.Any(t => t.Contains("sk-ant", StringComparison.OrdinalIgnoreCase)), Is.False);
-
-        var excluded = PrivacyAppPolicy.ParseExcludedAppNames(AppSettings.DefaultExcludedApps);
-        Assert.That(WakeAndSttController.ResolveSafeFrontmostApp("1Password", "1Password.exe", 99_999, true, excluded), Is.Null);
-        Assert.That(WakeAndSttController.ResolveSafeFrontmostApp("Bitwarden", "Bitwarden.exe", 99_999, true, excluded), Is.Null);
-        Assert.That(WakeAndSttController.ResolveSafeFrontmostApp("Windows Security", "SecHealthUI.exe", 99_999, true, excluded), Is.Null);
-        Assert.That(WakeAndSttController.ResolveSafeFrontmostApp("Benson", "Benson.exe", 99_999, true, excluded), Is.Null);
-        Assert.That(WakeAndSttController.ResolveSafeFrontmostApp("Host", "host.exe", Environment.ProcessId, true, excluded), Is.Null);
-        Assert.That(WakeAndSttController.ResolveSafeFrontmostApp("PowerPoint", "POWERPNT.EXE", 99_999, true, excluded), Is.EqualTo("PowerPoint"));
-
-        string safePrompt = CloudSttClient.BuildContextPrompt("benson", memory, "PowerPoint");
-        Assert.That(safePrompt.Length, Is.LessThanOrEqualTo(460));
-        Assert.That(safePrompt, Does.Contain("Windows assistant"));
-        Assert.That(safePrompt, Does.Contain("Active app: PowerPoint."));
-        Assert.That(safePrompt, Does.Not.Contain("sk-ant"));
-
-        string? blockedApp = WakeAndSttController.ResolveSafeFrontmostApp("1Password", "1Password.exe", 99_999, true, excluded);
-        string blockedPrompt = CloudSttClient.BuildContextPrompt("benson", memory, blockedApp);
-        Assert.That(blockedPrompt.Length, Is.LessThanOrEqualTo(460));
-        Assert.That(blockedPrompt, Does.Not.Contain("Active app:"));
-        Assert.That(blockedPrompt, Does.Not.Contain("1Password"));
-    }
-
-    [Test]
-    public async Task CloudSttClient_TranscribeAsync_RoutesGroqAndIncludesContextPrompt()
-    {
-        var handler = new CaptureHttpHandler("""{"text":"open notes"}""");
-        using var http = new HttpClient(handler);
-        var client = new CloudSttClient(http);
-        var pcm = new short[3_200];
-        Array.Fill(pcm, (short)2_000);
-
-        var result = await client.TranscribeAsync(
-            pcm,
-            STTProviderMode.Groq,
-            "gsk_test_key",
-            wakeWord: "benson",
-            contextPrompt: "Voice command for benson. Active app: Obsidian.");
-
-        Assert.That(result, Is.Not.Null);
-        Assert.That(result!.Value.Text, Is.EqualTo("open notes"));
-        Assert.That(handler.LastUri?.AbsoluteUri, Is.EqualTo("https://api.groq.com/openai/v1/audio/transcriptions"));
-        Assert.That(handler.LastAuthHeader, Is.EqualTo("Bearer gsk_test_key"));
-        Assert.That(handler.LastBodyAscii, Does.Contain("whisper-large-v3-turbo"));
-        Assert.That(handler.LastBodyAscii, Does.Contain("Active app: Obsidian."));
-    }
-
-    [Test]
-    public void SttMode_GroqMetadata_And_AppStatePersistence()
-    {
-        Assert.That(STTProviderMode.Groq.ShortLabel(), Is.EqualTo("Groq"));
-        Assert.That(STTProviderMode.Groq.IsCloud(), Is.True);
-        Assert.That(STTProviderMode.OpenAI.IsCloud(), Is.True);
-        Assert.That(STTProviderMode.Earlybird.IsCloud(), Is.False);
-        Assert.That(STTProviderMode.Parakeet.IsCloud(), Is.False);
-        Assert.That(STTProviderMode.WindowsLocal.IsCloud(), Is.False);
-        Assert.That(STTProviderMode.Groq.CloudModelId(), Is.EqualTo("whisper-large-v3-turbo"));
-        Assert.That(STTProviderMode.Groq.CloudEndpointUri()?.AbsoluteUri, Is.EqualTo("https://api.groq.com/openai/v1/audio/transcriptions"));
-        Assert.That(STTProviderMode.OpenAI.CloudModelId(), Is.EqualTo("gpt-4o-mini-transcribe"));
         Assert.That(STTProviderMode.WindowsLocal.UsesEarlybirdTriggerWhenAvailable(), Is.False);
         Assert.That(STTProviderMode.Earlybird.UsesEarlybirdTriggerWhenAvailable(), Is.True);
-        Assert.That(STTProviderMode.Parakeet.UsesEarlybirdTriggerWhenAvailable(), Is.True);
-        Assert.That(STTProviderMode.OpenAI.UsesEarlybirdTriggerWhenAvailable(), Is.True);
-        Assert.That(STTProviderMode.Groq.UsesEarlybirdTriggerWhenAvailable(), Is.True);
-        Assert.That(SecretAccount.Groq.KeyName(), Is.EqualTo("groq_api_key"));
+        Assert.That(STTProviderMode.Earlybird.RequiresParakeet(), Is.True);
+        Assert.That(STTProviderMode.WindowsLocal.RequiresParakeet(), Is.False);
+        Assert.That(Enum.GetNames<STTProviderMode>(), Is.EquivalentTo(new[] { "WindowsLocal", "Earlybird", "Parakeet" }), "the OpenAI and Groq engines are gone");
+        Assert.That(Enum.GetNames<SecretAccount>(), Does.Not.Contain("Groq"), "a saved Groq key is never read");
 
         string dir = Path.Combine(Path.GetTempPath(), $"benson-stt-test-{Guid.NewGuid():N}");
         Directory.CreateDirectory(dir);
         try
         {
-            string settingsPath = Path.Combine(dir, "settings.json");
-            string freshPath = Path.Combine(dir, "fresh.json");
             string logPath = Path.Combine(dir, "events.log");
             var secrets = new InMemorySecretStore();
+            foreach (var saved in new[] { "OpenAI", "openai", "Groq", "groq", "WindowsLocal", "Parakeet", "Ultra", "7" })
+            {
+                string settingsPath = Path.Combine(dir, $"settings-{Guid.NewGuid():N}.json");
+                File.WriteAllText(settingsPath, $$"""{ "SttMode": "{{saved}}", "ParakeetModelChoice": "EnglishV2", "WakeWord": "hey benson" }""");
+                var withEarlybird = new AppState(secrets, earlybirdAvailable: true, settingsPath: settingsPath, eventsLogPath: logPath);
+                Assert.That(withEarlybird.WakeWord, Is.EqualTo("hey benson"), $"a saved SttMode of {saved} must not stop the file from loading");
+                Assert.That(withEarlybird.SttMode, Is.EqualTo(STTProviderMode.Earlybird), $"a saved {saved} never picks the engine");
+                var noEarlybird = new AppState(secrets, earlybirdAvailable: false, settingsPath: settingsPath, eventsLogPath: logPath);
+                Assert.That(noEarlybird.SttMode, Is.EqualTo(STTProviderMode.WindowsLocal), "the system engine only when the Earlybird weights are missing");
+            }
 
-            var s1 = new AppState(secrets, earlybirdAvailable: true, settingsPath: settingsPath, eventsLogPath: logPath);
-            Assert.That(s1.SttMode, Is.EqualTo(STTProviderMode.Earlybird));
-            Assert.That(s1.HasGroqKey, Is.False);
-
-            s1.SttMode = STTProviderMode.Groq;
-            secrets.Save("gsk_dummy", SecretAccount.Groq);
-            s1.RefreshSecretStatus();
-            Assert.That(s1.HasGroqKey, Is.True);
-
-            var s2 = new AppState(secrets, earlybirdAvailable: true, settingsPath: settingsPath, eventsLogPath: logPath);
-            Assert.That(s2.SttMode, Is.EqualTo(STTProviderMode.Groq));
-            Assert.That(s2.HasGroqKey, Is.True);
-
-            s2.SttMode = STTProviderMode.WindowsLocal;
-            var s3 = new AppState(secrets, earlybirdAvailable: true, settingsPath: settingsPath, eventsLogPath: logPath);
-            Assert.That(s3.SttMode, Is.EqualTo(STTProviderMode.WindowsLocal));
-
-            var freshNoEb = new AppState(secrets, earlybirdAvailable: false, settingsPath: freshPath, eventsLogPath: logPath);
-            Assert.That(freshNoEb.SttMode, Is.EqualTo(STTProviderMode.WindowsLocal));
+            var fresh = new AppState(secrets, earlybirdAvailable: false, settingsPath: Path.Combine(dir, "fresh.json"), eventsLogPath: logPath);
+            var changed = new List<string>();
+            fresh.PropertyChanged += (_, e) => changed.Add(e.PropertyName ?? string.Empty);
+            fresh.IsEarlybirdAvailable = true;
+            Assert.That(fresh.SttMode, Is.EqualTo(STTProviderMode.Earlybird));
+            Assert.That(changed, Does.Contain(nameof(AppState.SttMode)));
         }
         finally
         {
@@ -308,17 +223,12 @@ public sealed class SttAccuracyTests
     [Test]
     public void AppState_OnboardingVoicePackAndAutoPresentRules()
     {
-        Assert.That(AppState.NeedsVoicePack(STTProviderMode.Earlybird, isParakeetInstalled: false, isSileroVadInstalled: true), Is.True);
-        Assert.That(AppState.NeedsVoicePack(STTProviderMode.Earlybird, isParakeetInstalled: true, isSileroVadInstalled: false), Is.True);
-        Assert.That(AppState.NeedsVoicePack(STTProviderMode.Earlybird, isParakeetInstalled: true, isSileroVadInstalled: true), Is.False);
-        Assert.That(AppState.NeedsVoicePack(STTProviderMode.Earlybird, isParakeetInstalled: true, isSileroVadInstalled: false, useSileroVad: false), Is.False);
-        Assert.That(AppState.NeedsVoicePack(STTProviderMode.Parakeet, isParakeetInstalled: false, isSileroVadInstalled: true), Is.True);
-        Assert.That(AppState.NeedsVoicePack(STTProviderMode.WindowsLocal, isParakeetInstalled: false, isSileroVadInstalled: true), Is.False);
-        Assert.That(AppState.NeedsVoicePack(STTProviderMode.WindowsLocal, isParakeetInstalled: false, isSileroVadInstalled: false), Is.True);
-        Assert.That(AppState.NeedsVoicePack(STTProviderMode.WindowsLocal, isParakeetInstalled: false, isSileroVadInstalled: false, useSileroVad: false), Is.False);
-        Assert.That(AppState.NeedsVoicePack(STTProviderMode.Groq, isParakeetInstalled: false, isSileroVadInstalled: true), Is.False);
-        Assert.That(AppState.NeedsVoicePack(STTProviderMode.OpenAI, isParakeetInstalled: false, isSileroVadInstalled: false), Is.True);
-        Assert.That(AppState.NeedsVoicePack(STTProviderMode.OpenAI, isParakeetInstalled: false, isSileroVadInstalled: false, useSileroVad: false), Is.False);
+        // Silero speech detection is always on; Parakeet is needed unless commands go to the system speech engine.
+        Assert.That(AppState.NeedsVoicePack(needsParakeet: true, isParakeetInstalled: false, isSileroVadInstalled: true), Is.True);
+        Assert.That(AppState.NeedsVoicePack(needsParakeet: true, isParakeetInstalled: true, isSileroVadInstalled: false), Is.True);
+        Assert.That(AppState.NeedsVoicePack(needsParakeet: true, isParakeetInstalled: true, isSileroVadInstalled: true), Is.False);
+        Assert.That(AppState.NeedsVoicePack(needsParakeet: false, isParakeetInstalled: false, isSileroVadInstalled: true), Is.False);
+        Assert.That(AppState.NeedsVoicePack(needsParakeet: false, isParakeetInstalled: false, isSileroVadInstalled: false), Is.True);
 
         Assert.That(AppState.AutoPresentOnboardingStep(false, needsProvider: true, needsVoicePack: true), Is.EqualTo(0));
         Assert.That(AppState.AutoPresentOnboardingStep(false, needsProvider: false, needsVoicePack: true), Is.EqualTo(3));
@@ -411,18 +321,72 @@ public sealed class SttAccuracyTests
     }
 
     [Test]
-    public void V052_ParakeetModelChoiceDefaultAndMetadata()
+    public void V052_ParakeetModelPicksItselfFromTheLanguages()
     {
-        Assert.That(AppState.ResolveDefaultParakeetChoice(ParakeetModelChoice.MultilingualV3, hasV2Cached: true, hasV3Cached: false, "en-US"), Is.EqualTo(ParakeetModelChoice.MultilingualV3));
-        Assert.That(AppState.ResolveDefaultParakeetChoice(null, hasV2Cached: false, hasV3Cached: true, "en-US"), Is.EqualTo(ParakeetModelChoice.MultilingualV3));
-        Assert.That(AppState.ResolveDefaultParakeetChoice(null, hasV2Cached: true, hasV3Cached: true, "en-US"), Is.EqualTo(ParakeetModelChoice.EnglishV2));
-        Assert.That(AppState.ResolveDefaultParakeetChoice(null, hasV2Cached: false, hasV3Cached: false, "en-US"), Is.EqualTo(ParakeetModelChoice.EnglishV2));
-        Assert.That(AppState.ResolveDefaultParakeetChoice(null, hasV2Cached: false, hasV3Cached: false, "pt-BR"), Is.EqualTo(ParakeetModelChoice.MultilingualV3));
+        static SpeechLanguagePlan Plan(params string[] langs) => new(langs, new HashSet<string>());
+
+        // English (v2) when every preferred language is English, Multilingual otherwise.
+        Assert.That(Plan("en-US").ParakeetChoice(hasV2Cached: false, hasV3Cached: false), Is.EqualTo(ParakeetModelChoice.EnglishV2));
+        Assert.That(Plan("en-GB", "en-US").ParakeetChoice(false, false), Is.EqualTo(ParakeetModelChoice.EnglishV2));
+        Assert.That(Plan("en-US", "de-DE").ParakeetChoice(false, false), Is.EqualTo(ParakeetModelChoice.MultilingualV3));
+        Assert.That(Plan("pt-BR").ParakeetChoice(hasV2Cached: true, hasV3Cached: false), Is.EqualTo(ParakeetModelChoice.MultilingualV3));
+        Assert.That(Plan("ja-JP").ParakeetChoice(false, false), Is.EqualTo(ParakeetModelChoice.MultilingualV3));
+        // An English-only person who already has only Multilingual keeps it (it covers English; nothing downloads again).
+        Assert.That(Plan("en-US").ParakeetChoice(hasV2Cached: false, hasV3Cached: true), Is.EqualTo(ParakeetModelChoice.MultilingualV3));
+        Assert.That(Plan("en-US").ParakeetChoice(hasV2Cached: true, hasV3Cached: true), Is.EqualTo(ParakeetModelChoice.EnglishV2));
 
         Assert.That(ParakeetModelChoice.EnglishV2.ShortName(), Is.EqualTo("Parakeet v2"));
         Assert.That(ParakeetModelChoice.EnglishV2.ArchiveDirectoryName(), Is.EqualTo("sherpa-onnx-nemo-parakeet-tdt-0.6b-v2-int8"));
         Assert.That(ParakeetModelChoice.MultilingualV3.ShortName(), Is.EqualTo("Parakeet v3"));
         Assert.That(ParakeetModelChoice.MultilingualV3.ArchiveDirectoryName(), Is.EqualTo("sherpa-onnx-nemo-parakeet-tdt-0.6b-v3-int8"));
+    }
+
+    [Test]
+    public void SpeechLanguagePlan_SystemEngineTakesLanguagesTheVoicePackDoesNotCover()
+    {
+        var engine = new HashSet<string> { "en", "ja", "zh" };
+        Assert.That(SpeechLanguagePlan.ParakeetMultilingualLanguages, Has.Count.EqualTo(25));
+        foreach (var code in new[] { "bg", "hr", "cs", "da", "nl", "en", "et", "fi", "fr", "de", "el", "hu", "it", "lv", "lt", "mt", "pl", "pt", "ro", "ru", "sk", "sl", "es", "sv", "uk" })
+            Assert.That(SpeechLanguagePlan.ParakeetMultilingualLanguages, Does.Contain(code));
+
+        Assert.That(new SpeechLanguagePlan(["ja-JP"], engine).UsesSystemEngineForCommands, Is.True);
+        Assert.That(new SpeechLanguagePlan(["ja-JP"], engine).PrimaryLanguageTag, Is.EqualTo("ja-JP"));
+        Assert.That(new SpeechLanguagePlan(["ar-SA"], engine).UsesSystemEngineForCommands, Is.False, "no recognizer for Arabic: the voice pack stays");
+        Assert.That(new SpeechLanguagePlan(["de-DE"], engine).UsesSystemEngineForCommands, Is.False, "German is covered by the voice pack");
+        Assert.That(new SpeechLanguagePlan(["en-US", "ja-JP"], engine).UsesSystemEngineForCommands, Is.False, "the first language decides");
+        Assert.That(new SpeechLanguagePlan(["zh-Hans-CN"], new HashSet<string>()).UsesSystemEngineForCommands, Is.False, "no system engine (Linux)");
+
+        Assert.That(SpeechLanguagePlan.LanguageCode("pt_BR.UTF-8"), Is.EqualTo("pt"));
+        Assert.That(SpeechLanguagePlan.LanguageCode("zh-Hans-CN"), Is.EqualTo("zh"));
+        Assert.That(SpeechLanguagePlan.LanguageCode("C"), Is.EqualTo("en"));
+        Assert.That(SpeechLanguagePlan.LanguageCode(""), Is.Empty);
+        Assert.That(new SpeechLanguagePlan([], engine).IsEnglishOnly, Is.True);
+        Assert.That(SpeechLanguagePlan.SystemPreferredLanguages(), Is.Not.Empty);
+
+        // AppState follows the plan: commands go to the system engine only with Earlybird hearing the wake phrase.
+        string dir = Path.Combine(Path.GetTempPath(), $"benson-lang-{Guid.NewGuid():N}");
+        Directory.CreateDirectory(dir);
+        try
+        {
+            var state = new AppState(new InMemorySecretStore(), earlybirdAvailable: true, settingsPath: Path.Combine(dir, "s.json"), eventsLogPath: Path.Combine(dir, "e.log"))
+            {
+                PreferredSpeechLanguages = ["ja-JP"],
+                SystemSpeechLanguages = engine
+            };
+            Assert.That(state.UsesSystemSpeechForCommands, Is.True);
+            Assert.That(state.NeedsParakeet, Is.False, "no voice pack download for a language it does not cover");
+            Assert.That(state.ParakeetModelChoice, Is.EqualTo(ParakeetModelChoice.MultilingualV3));
+            state.PreferredSpeechLanguages = ["en-US"];
+            Assert.That(state.UsesSystemSpeechForCommands, Is.False);
+            Assert.That(state.NeedsParakeet, Is.True);
+            state.IsEarlybirdAvailable = false;
+            state.PreferredSpeechLanguages = ["ja-JP"];
+            Assert.That(state.UsesSystemSpeechForCommands, Is.False, "without Earlybird the system engine already hears everything");
+        }
+        finally
+        {
+            try { Directory.Delete(dir, recursive: true); } catch { }
+        }
     }
 
     [Test]
@@ -556,27 +520,5 @@ public sealed class SttAccuracyTests
 
         Assert.That(OrchestratorHelpers.RecommendedScreenshotMaxWidth("pick a date on the calendar", "Brave", false, false, false), Is.EqualTo(1280));
         Assert.That(OrchestratorHelpers.RecommendedScreenshotMaxWidth("scroll down", "Calendar", false, false, false), Is.EqualTo(1280));
-    }
-
-    private sealed class CaptureHttpHandler(string responseJson) : HttpMessageHandler
-    {
-        public Uri? LastUri { get; private set; }
-        public string? LastAuthHeader { get; private set; }
-        public string LastBodyAscii { get; private set; } = string.Empty;
-
-        protected override async Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken cancellationToken)
-        {
-            LastUri = request.RequestUri;
-            LastAuthHeader = request.Headers.Authorization?.ToString();
-            if (request.Content is not null)
-            {
-                byte[] bytes = await request.Content.ReadAsByteArrayAsync(cancellationToken).ConfigureAwait(false);
-                LastBodyAscii = Encoding.Latin1.GetString(bytes);
-            }
-            return new HttpResponseMessage(HttpStatusCode.OK)
-            {
-                Content = new StringContent(responseJson, Encoding.UTF8, "application/json")
-            };
-        }
     }
 }

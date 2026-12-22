@@ -51,15 +51,62 @@ final class SettingsSearchTests: XCTestCase {
     }
 
     func testEveryWordMustMatch() {
-        let results = SettingsSearch.results(for: "wake media")
-        XCTAssertEqual(results, [SettingsIndex.wakeWordDuringMedia])
+        let results = SettingsSearch.results(for: "push mode")
+        XCTAssertEqual(results, [SettingsIndex.pushToTalkMode])
         XCTAssertTrue(SettingsSearch.results(for: "wake zebra").isEmpty)
     }
 
     func testFindsSettingByOtherWords() {
         XCTAssertTrue(SettingsSearch.results(for: "ollama").contains(SettingsIndex.customEndpoint))
-        XCTAssertTrue(SettingsSearch.results(for: "barge").contains(SettingsIndex.interruptWhileSpeaking))
         XCTAssertTrue(SettingsSearch.results(for: "1password").contains(SettingsIndex.hiddenApps))
+        XCTAssertTrue(SettingsSearch.results(for: "bank").contains(SettingsIndex.hiddenApps))
+        // Former settings lead to where their automatic behaviour now lives.
+        XCTAssertTrue(SettingsSearch.results(for: "privacy shield").contains(SettingsIndex.hiddenApps))
+        XCTAssertTrue(SettingsSearch.results(for: "speech engine").contains(SettingsIndex.voicePack))
+        XCTAssertTrue(SettingsSearch.results(for: "deep model").contains(SettingsIndex.effort))
+    }
+
+    /// The settings that became automatic or were removed have no row and no search entry any more.
+    func testRemovedSettingsAreGoneFromTheIndex() {
+        let removedIDs = [
+            "general.topBarPosition", "voice.interrupt", "voice.speechEngine", "voice.parakeetModel", "voice.groqKey",
+            "voice.ignoreSideConversation", "voice.wakeWordDuringMedia", "voice.pauseWhenLocked",
+            "voice.smartSpeechDetection", "model.exactEffort", "model.autoBoost", "model.deepEscalation",
+            "model.speculativeOverlap", "model.openAIFastMode", "model.openAIWebSocket", "model.trimAccessibilityList",
+            "model.cropToActiveWindow", "model.screenshotHistory", "model.screenshotEveryTurn",
+            "model.skipNavigationScreenshot", "model.dropEarlierScreenshots", "model.highResScreenshots",
+            "model.checkFinishedTasks", "model.doubleCheck", "model.snapNearMiss", "permissions.tryDemo",
+            "permissions.testCommand", "privacy.shield", "privacy.countdownSending", "privacy.countdownLinks",
+            "privacy.instantShortcuts", "models.silero", "models.earlybird", "activity.resetSpending",
+            "activity.memory", "local.clickModelAllClicks"
+        ]
+        for id in removedIDs {
+            XCTAssertNil(SettingsIndex.entry(withID: id), id)
+        }
+        XCTAssertTrue(SettingsSearch.results(for: "groq").isEmpty)
+        XCTAssertTrue(SettingsSearch.results(for: "barge").isEmpty)
+    }
+
+    func testProviderSpecificRowsShowOnlyForTheirProvider() {
+        func visible(_ provider: LLMProviderChoice, model: String = OpenRouterCatalog.defaultModel) -> [SettingsSearchEntry] {
+            SettingsIndex.visibleEntries(provider: provider, openRouterModelID: model)
+        }
+        XCTAssertTrue(visible(.openAI).contains(SettingsIndex.openAITerra))
+        XCTAssertFalse(visible(.anthropic).contains(SettingsIndex.openAITerra))
+        XCTAssertTrue(visible(.anthropic).contains(SettingsIndex.serverWebSearch))
+        XCTAssertFalse(visible(.openAI).contains(SettingsIndex.serverWebSearch))
+        XCTAssertTrue(visible(.custom).contains(SettingsIndex.numberedMarks))
+        XCTAssertTrue(visible(.custom).contains(SettingsIndex.clickCoordinates))
+        XCTAssertFalse(visible(.anthropic).contains(SettingsIndex.numberedMarks))
+        XCTAssertFalse(visible(.openRouter).contains(SettingsIndex.numberedMarks), "Claude on OpenRouter reads coordinates well")
+        XCTAssertTrue(visible(.openRouter, model: "deepseek/deepseek-v4-flash").contains(SettingsIndex.numberedMarks))
+        XCTAssertTrue(visible(.openRouter).contains(SettingsIndex.openRouterModel))
+        XCTAssertFalse(visible(.anthropic).contains(SettingsIndex.openRouterModel))
+        // A search for a row another provider would show finds nothing to point at.
+        XCTAssertTrue(SettingsSearch.results(for: "terra", in: visible(.anthropic)).isEmpty)
+        XCTAssertEqual(SettingsSearch.results(for: "terra", in: visible(.openAI)), [SettingsIndex.openAITerra])
+        // The provider row still answers for local models.
+        XCTAssertTrue(SettingsSearch.results(for: "ollama", in: visible(.anthropic)).contains(SettingsIndex.provider))
     }
 
     func testTitleMatchesRankAboveKeywordMatches() {
@@ -68,7 +115,7 @@ final class SettingsSearchTests: XCTestCase {
         let results = SettingsSearch.results(for: "microphone")
         XCTAssertEqual(Array(results.prefix(2)), [SettingsIndex.microphone, SettingsIndex.micPermission])
         let keyword = SettingsSearch.results(for: "silero")
-        XCTAssertEqual(keyword.first, SettingsIndex.smartSpeechDetection)
+        XCTAssertEqual(keyword.first, SettingsIndex.voicePack)
     }
 
     func testResultsKeepPageOrderForTies() {
@@ -86,26 +133,16 @@ final class SettingsSearchTests: XCTestCase {
     }
 
     func testAdvancedSettingsAreMarked() {
-        XCTAssertTrue(SettingsIndex.customEndpoint.isAdvanced)
-        XCTAssertTrue(SettingsIndex.speechEngine.isAdvanced)
+        for entry in [SettingsIndex.stopShortcut, SettingsIndex.echoCancellation, SettingsIndex.rememberMacAudio,
+                      SettingsIndex.clickCoordinates, SettingsIndex.helperKeys, SettingsIndex.terminalCommands,
+                      SettingsIndex.backgroundMode, SettingsIndex.browserCDP, LocalClickModelSlot.model] {
+            XCTAssertTrue(entry.isAdvanced, entry.title)
+        }
+        // "Local or custom" is a provider now, not a switch under Show advanced.
+        XCTAssertFalse(SettingsIndex.customEndpoint.isAdvanced)
         XCTAssertFalse(SettingsIndex.wakePhrase.isAdvanced)
         XCTAssertFalse(SettingsIndex.apiKey.isAdvanced)
-    }
-
-    func testLatencySettingsAreSearchableNextToScreenshotOnEveryTurn() {
-        let latency = [
-            SettingsIndex.skipNavigationScreenshot,
-            SettingsIndex.dropEarlierCommandScreenshots,
-            SettingsIndex.trimAccessibilityList,
-        ]
-        for entry in latency {
-            XCTAssertEqual(entry.page, SettingsIndex.screenshotEveryTurn.page, entry.title)
-            XCTAssertTrue(entry.isAdvanced, entry.title)
-            XCTAssertTrue(SettingsIndex.all.contains(entry), entry.title)
-        }
-        XCTAssertEqual(SettingsSearch.results(for: "skip the screenshot").first, SettingsIndex.skipNavigationScreenshot)
-        XCTAssertTrue(SettingsSearch.results(for: "earlier screenshots").contains(SettingsIndex.dropEarlierCommandScreenshots))
-        XCTAssertTrue(SettingsSearch.results(for: "accessibility").contains(SettingsIndex.trimAccessibilityList))
+        XCTAssertFalse(SettingsIndex.hiddenApps.isAdvanced)
     }
 
     // MARK: - Navigator
@@ -113,12 +150,12 @@ final class SettingsSearchTests: XCTestCase {
     @MainActor
     func testRevealOpensPageAdvancedAndScrollTarget() {
         let navigator = SettingsNavigator()
-        navigator.reveal(SettingsIndex.speechEngine)
+        navigator.reveal(SettingsIndex.echoCancellation)
         XCTAssertEqual(navigator.page, .voice)
         XCTAssertTrue(navigator.isAdvancedExpanded(.voice))
-        XCTAssertEqual(navigator.scrollTarget, SettingsIndex.speechEngine.id)
-        XCTAssertEqual(navigator.highlightedID, SettingsIndex.speechEngine.id)
-        XCTAssertEqual(navigator.sidebarSelection, .result(SettingsIndex.speechEngine.id))
+        XCTAssertEqual(navigator.scrollTarget, SettingsIndex.echoCancellation.id)
+        XCTAssertEqual(navigator.highlightedID, SettingsIndex.echoCancellation.id)
+        XCTAssertEqual(navigator.sidebarSelection, .result(SettingsIndex.echoCancellation.id))
 
         navigator.reveal(SettingsIndex.wakePhrase)
         XCTAssertEqual(navigator.page, .voice)
@@ -165,9 +202,9 @@ final class SettingsSearchTests: XCTestCase {
 
     func testClickModelSlotIsFilledIn() {
         XCTAssertTrue(LocalClickModelSlot.isAvailable)
-        XCTAssertEqual(LocalClickModelSlot.searchEntries.map(\.page), [.localModels, .localModels])
+        XCTAssertEqual(LocalClickModelSlot.searchEntries.map(\.page), [.localModels])
         XCTAssertEqual(LocalClickModelSlot.creditLine, LocalClickModelInfo.credit)
         XCTAssertTrue(SettingsSearch.results(for: "swooplet").contains(LocalClickModelSlot.model))
-        XCTAssertTrue(SettingsSearch.results(for: "all clicks").contains(LocalClickModelSlot.allClicks))
+        XCTAssertTrue(SettingsSearch.results(for: "all clicks").isEmpty, "the all-clicks comparison is a developer key")
     }
 }

@@ -2983,15 +2983,14 @@ private actor EarlybirdModelWorker {
 /// Native Swift + Apple Accelerate `Earlybird-29M` predictive streaming STT controller:
 /// - Streams 80 ms chunks with `−90 ms` predictive word emissions, per-word confidence, and gated next-2-word guesses.
 /// - Zero Python runtime, zero external downloads (bundled 17 MB weights kept packed in RAM -> ~17.5 MB footprint!).
-/// - Confidence-gated Hybrid mode: skips Parakeet completely (0 ms wait!) when every command word has `>= 0.96` confidence,
-///   and auto-refines uncertain proper nouns via Parakeet Ultra (~85 ms in parallel with Turn-1 perception).
+/// - Earlybird hears the wake word and shows the live preview only. Every command is heard again, whole, by the voice
+///   pack (Parakeet v2 for English) during the end-of-speech wait: Earlybird alone has 16-62% word errors (the speech tests).
 @MainActor
 public final class EarlybirdLocalSTT {
     public static let shared = EarlybirdLocalSTT()
 
-    /// Word confidence threshold above which Earlybird's transcript is trusted without Parakeet refinement (0 ms wait!).
-    /// Set strictly to 0.96 so Earlybird skips Parakeet only on near-certain words, while Parakeet Ultra (600M, 2.13% WER)
-    /// refines all other LLM commands IN PARALLEL with Turn-1 perception (~0–15 ms net wait!).
+    /// Earlybird word confidence that counts as confident for live, reversible reflexes (the speculative pre-open of
+    /// an app or site). It never makes Earlybird's text the final command.
     public nonisolated static let highConfidenceThreshold: Float = 0.96
 
     /// Automatic 20s context reset ONLY runs on idle background speech (`!isCommandActive`) so active utterances are never wiped.
@@ -3280,11 +3279,10 @@ public final class EarlybirdLocalSTT {
         return outWords.joined(separator: " ")
     }
 
-    /// Handoff rule for Hybrid Earlybird + Parakeet:
-    /// - When `alwaysRefineNonTrivial` is `true` (default), refines every non-trivial command via Parakeet Ultra
-    ///   (which overlaps Turn-1 perception warmup for ~0-15 ms net wait) so confident 4-bit mishearings still get fixed.
-    /// - Skips trivial single-step commands ONLY when Earlybird is near-certain (`>= 0.98`), so a mumbled command
-    ///   misheard as "close tab" at low confidence still gets refined.
+    /// Whether the voice pack hears a command again after Earlybird: always. Earlybird's text is never the final
+    /// command, however confident it is ("scroll down" came out as "down scroll down"); the voice pack on the whole
+    /// utterance costs about 45 ms and runs during the end-of-speech wait. Kept as a function for the Windows mirror
+    /// and the tests.
     public nonisolated static func shouldRefineWithParakeet(
         update: EarlybirdUpdate?,
         commandText: String,
@@ -3293,20 +3291,7 @@ public final class EarlybirdLocalSTT {
         threshold: Float = highConfidenceThreshold,
         alwaysRefineNonTrivial: Bool = true
     ) -> Bool {
-        let minConf = update?.minCommandWordConfidence(
-            wakeWord: wakeWord,
-            capturedViaWakeWord: capturedViaWakeWord
-        ) ?? 0.0
-        if WakeAndSTTManager.shouldSkipCloudRefine(for: commandText) {
-            return minConf < 0.98
-        }
-        if alwaysRefineNonTrivial {
-            return true
-        }
-        guard let update, !update.words.isEmpty else {
-            return true
-        }
-        return minConf < threshold
+        true
     }
 
     /// Load weights into RAM on a background thread (~45 ms) and start the FIFO streaming loop.

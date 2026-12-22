@@ -10,7 +10,7 @@ namespace Benson.Core.Brain;
 public static class PausePolicy
 {
     /// <summary>Shown in the status pill while paused (part of the pill's fixed vocabulary).</summary>
-    public const string PausedStatusLabel = "Paused, you moved the mouse";
+    public const string PausedStatusLabel = "Paused";
 
     /// <summary>A paused task that nobody resumes is ended quietly after this many seconds.</summary>
     public const double ExpirySeconds = 300.0;

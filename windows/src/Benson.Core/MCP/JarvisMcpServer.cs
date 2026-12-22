@@ -372,11 +372,13 @@ public sealed class JarvisMcpServer
 
     private static (bool Enabled, HashSet<string> ExcludedApps, bool DefaultBackground) ReadPrivacySettings()
     {
+        // Privacy Shield is always on: the Hidden apps and sites list always applies, and a browser showing a bank,
+        // payment or password manager site (or a site in the list) is hidden like an app.
         var s = SettingsStore.Load();
-        var excluded = s.EnablePrivacyShield
-            ? PrivacyAppPolicy.ParseExcludedAppNames(s.ExcludedPrivacyApps)
-            : new HashSet<string>(StringComparer.OrdinalIgnoreCase);
-        return (s.EnablePrivacyShield, excluded, s.BackgroundModeEnabled);
+        var excluded = PrivacyAppPolicy.ParseExcludedAppNames(s.ExcludedPrivacyApps);
+        SensitiveSiteGuard.Shared.UpdateUserEntries(SensitiveSites.SplitEntries(s.ExcludedPrivacyApps));
+        SensitiveSiteGuard.Shared.Refresh();
+        return (true, excluded, s.BackgroundModeEnabled);
     }
 
     private static (bool Enabled, HashSet<string> ExcludedApps, bool DefaultBackground) NormalizePrivacyPrefs(

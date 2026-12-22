@@ -156,7 +156,7 @@ public final class InputInjector: @unchecked Sendable {
     static let humanOverrideMinDelaySeconds: Double = 0.035
     static let humanOverrideMinDistance: CGFloat = 65
     static let hoverPreservingCursorDelayUs: useconds_t = 140_000
-    static let clipboardRestoreDelayUs: useconds_t = 180_000
+    static let clipboardRestoreDelayUs: useconds_t = 450_000
     public static let inlineTypingMaxLength: Int = 120
     private static let maxClipboardSnapshotBytes: Int = 5 * 1024 * 1024
     public static let chatAppsRequiringShiftReturn: Set<String> = [
@@ -166,7 +166,22 @@ public final class InputInjector: @unchecked Sendable {
         "messages",
         "telegram",
         "chatgpt",
-        "microsoft teams"
+        "microsoft teams",
+        "claude",
+        "claude desktop",
+        "linear",
+        "github",
+        "github desktop",
+        "zoom",
+        "zoom.us",
+        "google chat",
+        "beeper"
+    ]
+
+    /// Apps whose text editors / terminals can drop multi-char Unicode bursts when chunks are too large.
+    private static let conservativeTypingApps: Set<String> = [
+        "terminal", "iterm", "iterm2", "warp", "ghostty", "alacritty", "kitty", "wezterm", "hyper",
+        "slack", "discord", "whatsapp", "notion", "visual studio code", "code", "cursor", "claude", "linear", "obsidian"
     ]
 
     /// Returns `true` when inline newline typing should emit `Shift+Return` instead of raw `Return`
@@ -780,6 +795,7 @@ public final class InputInjector: @unchecked Sendable {
             tapState.withLock { $0.lastSyntheticKeyAt = now }
         }
         event.post(tap: .cghidEventTap)
+        InputClock.noteInput()
     }
 
     // MARK: - Mouse Actions (Distance-Scaled Real-Cursor Glide)
@@ -792,19 +808,19 @@ public final class InputInjector: @unchecked Sendable {
         }
     }
 
-    /// Distance-scaled glide duration: tiny hops (<18 px) are 0 ms, short hops take 12–22 ms,
+    /// Distance-scaled glide duration: tiny hops (<18 px) are 0 ms, short hops take 6–10 ms,
     /// long across-screen hops smoothly ramp up to `maxDurationMs`.
     public static func scaledGlideDurationMs(distance: CGFloat, maxDurationMs: Int) -> Int {
         guard distance >= 18, maxDurationMs > 0 else { return 0 }
-        let floorMs = min(12, maxDurationMs)
+        let floorMs = min(6, maxDurationMs)
         let frac = min(1.0, max(0.0, Double(distance - 18.0) / 560.0))
         let scaled = Int((Double(floorMs) + frac * Double(maxDurationMs - floorMs)).rounded())
         return min(maxDurationMs, max(floorMs, scaled))
     }
 
-    /// Glides the real macOS cursor smoothly along an ease-out curve (distance-scaled 12–38 ms) right onto
-    /// the target before clicking — snappy, natural, and locked 1:1 with the custom Jarvis cursor.
-    public func glideMouse(to target: CGPoint, durationMs: Int = 38) {
+    /// Glides the real macOS cursor smoothly along an ease-out curve (snappy 6–10 ms default) right onto
+    /// the target before clicking — crisp, instant-feeling, and locked 1:1 with the custom Jarvis cursor.
+    public func glideMouse(to target: CGPoint, durationMs: Int = 10) {
         let start = currentMouseLocation()
         let dist = hypot(target.x - start.x, target.y - start.y)
         let effectiveDurationMs = Self.scaledGlideDurationMs(distance: dist, maxDurationMs: durationMs)
@@ -813,8 +829,8 @@ public final class InputInjector: @unchecked Sendable {
             onCursorGlideFrame?(target)
             return
         }
-        let steps = min(9, max(3, Int(dist / 130) + 3))
-        let stepSleepUs = useconds_t(max(2_500, (effectiveDurationMs * 1000) / steps))
+        let steps = min(5, max(2, Int(dist / 220) + 2))
+        let stepSleepUs = useconds_t(max(2_000, (effectiveDurationMs * 1000) / steps))
         for i in 1...steps {
             let t = CGFloat(i) / CGFloat(steps)
             let u = 1.0 - t
@@ -836,8 +852,8 @@ public final class InputInjector: @unchecked Sendable {
         let upType: CGEventType = rightButton ? .rightMouseUp : .leftMouseUp
         let button: CGMouseButton = rightButton ? .right : .left
 
-        glideMouse(to: point, durationMs: 38)
-        usleep(6_000)
+        glideMouse(to: point, durationMs: 10)
+        usleep(2_000)
 
         for n in 1...max(1, clickCount) {
             recordSyntheticPoint(point)
@@ -848,9 +864,9 @@ public final class InputInjector: @unchecked Sendable {
                 down.setIntegerValueField(.mouseEventClickState, value: Int64(n))
                 up.setIntegerValueField(.mouseEventClickState, value: Int64(n))
                 tagAndPost(down)
-                usleep(28_000)
+                usleep(12_000)
                 tagAndPost(up)
-                if n < clickCount { usleep(24_000) }
+                if n < clickCount { usleep(14_000) }
             }
         }
     }
@@ -864,7 +880,7 @@ public final class InputInjector: @unchecked Sendable {
     }
 
     /// Background Mode non-hijacking click: NEVER calls `glideMouse` on the user's physical mouse.
-    /// Animates only Jarvis's HUD cursor, fires an instant 28 ms click at `point`, waits 25 ms post-up
+    /// Animates only Jarvis's HUD cursor, fires a snappy 12 ms click at `point`, waits 10 ms post-up
     /// so target apps register the click, and smoothly restores the physical pointer via `CGWarpMouseCursorPosition`.
     public func clickPreservingCursor(at point: CGPoint, clickCount: Int = 1, rightButton: Bool = false) {
         let savedCursor = currentMouseLocation()
@@ -874,7 +890,7 @@ public final class InputInjector: @unchecked Sendable {
 
         onCursorGlideFrame?(point)
         moveMouse(to: point)
-        usleep(6_000)
+        usleep(2_000)
         for n in 1...max(1, clickCount) {
             recordSyntheticPoint(point)
             if let down = CGEvent(mouseEventSource: cachedEventSource, mouseType: downType, mouseCursorPosition: point, mouseButton: button),
@@ -884,12 +900,12 @@ public final class InputInjector: @unchecked Sendable {
                 down.setIntegerValueField(.mouseEventClickState, value: Int64(n))
                 up.setIntegerValueField(.mouseEventClickState, value: Int64(n))
                 tagAndPost(down)
-                usleep(28_000)
+                usleep(12_000)
                 tagAndPost(up)
-                if n < clickCount { usleep(24_000) }
+                if n < clickCount { usleep(14_000) }
             }
         }
-        usleep(25_000)
+        usleep(10_000)
         warpRestorePhysicalCursor(to: savedCursor)
     }
 
@@ -1234,10 +1250,18 @@ public final class InputInjector: @unchecked Sendable {
             useShiftReturn = false
         }
         let src = cachedEventSource ?? CGEventSource(stateID: .hidSystemState)
+        let frontLow = (NSWorkspace.shared.frontmostApplication?.localizedName ?? "").lowercased()
+        let isConservativeApp = Self.conservativeTypingApps.contains(frontLow)
+        let chunkCap = isConservativeApp ? 8 : 16
+        let postDownUs: useconds_t = isConservativeApp ? 3_500 : 2_000
+        let interChunkUs: useconds_t = isConservativeApp ? 5_000 : 3_000
 
         for (lineIdx, lineSub) in lines.enumerated() {
             if !lineSub.isEmpty {
-                for chunk in Self.utf16SafeChunks(String(lineSub), maxUnits: 20) {
+                let lineStr = String(lineSub)
+                let hasNonASCII = lineStr.unicodeScalars.contains { !$0.isASCII }
+                let effectiveCap = hasNonASCII ? min(chunkCap, 6) : chunkCap
+                for chunk in Self.utf16SafeChunks(lineStr, maxUnits: effectiveCap) {
                     var slice = chunk
                     if let down = CGEvent(keyboardEventSource: src, virtualKey: 0, keyDown: true),
                        let up = CGEvent(keyboardEventSource: src, virtualKey: 0, keyDown: false) {
@@ -1246,10 +1270,10 @@ public final class InputInjector: @unchecked Sendable {
                         down.keyboardSetUnicodeString(stringLength: slice.count, unicodeString: &slice)
                         up.keyboardSetUnicodeString(stringLength: slice.count, unicodeString: &slice)
                         tagAndPost(down)
-                        usleep(2_000)
+                        usleep(postDownUs)
                         tagAndPost(up)
                     }
-                    usleep(3_000)
+                    usleep(interChunkUs)
                 }
             }
             if lineIdx < lines.count - 1 {
@@ -1344,9 +1368,9 @@ public final class InputInjector: @unchecked Sendable {
                 tagAndPost(modDown)
             }
         }
-        if !modEntries.isEmpty { usleep(10_000) }
+        if !modEntries.isEmpty { usleep(4_000) }
 
-        let holdUs: useconds_t = (code == CGKeyCode(kVK_Delete) || code == CGKeyCode(kVK_ForwardDelete) || code == CGKeyCode(kVK_Return)) ? 26_000 : 25_000
+        let holdUs: useconds_t = 12_000
         if let down = CGEvent(keyboardEventSource: src, virtualKey: code, keyDown: true),
            let up = CGEvent(keyboardEventSource: src, virtualKey: code, keyDown: false) {
             down.flags = flags
@@ -1357,7 +1381,7 @@ public final class InputInjector: @unchecked Sendable {
         }
 
         if !modEntries.isEmpty {
-            usleep(10_000)
+            usleep(4_000)
             for entry in modEntries.reversed() {
                 activeFlags.remove(entry.flag)
                 if let modUp = CGEvent(keyboardEventSource: src, virtualKey: entry.code, keyDown: false) {
@@ -1379,6 +1403,24 @@ public final class InputInjector: @unchecked Sendable {
             return pressKey(mainKey, modifiers: mods)
         }
         return false
+    }
+
+    /// macOS's own window tiling (macOS 15 and later): Globe-Control with an arrow, or with F to fill the screen.
+    public func pressTilingShortcut(_ layout: WindowArranger.Layout) {
+        let key: (code: Int, flags: CGEventFlags)
+        switch layout {
+        case .left: key = (kVK_LeftArrow, [.maskControl, .maskSecondaryFn, .maskNumericPad])
+        case .right: key = (kVK_RightArrow, [.maskControl, .maskSecondaryFn, .maskNumericPad])
+        case .maximize: key = (kVK_ANSI_F, [.maskControl, .maskSecondaryFn])
+        }
+        let source = cachedEventSource ?? CGEventSource(stateID: .hidSystemState)
+        guard let down = CGEvent(keyboardEventSource: source, virtualKey: CGKeyCode(key.code), keyDown: true),
+              let up = CGEvent(keyboardEventSource: source, virtualKey: CGKeyCode(key.code), keyDown: false) else { return }
+        down.flags = key.flags
+        up.flags = key.flags
+        tagAndPost(down)
+        usleep(12_000)
+        tagAndPost(up)
     }
 
     /// Native macOS HID system-defined media/hardware keys (<1 ms, zero subprocesses):
@@ -1444,7 +1486,132 @@ public final class InputInjector: @unchecked Sendable {
         }
     }
 
+    /// Caches virtual keycode lookup per active macOS keyboard input source via `TISCopyCurrentKeyboardLayoutInputSource`
+    /// and `UCKeyTranslate`, fixing non-QWERTY layouts (AZERTY `Cmd+A` never hits `Cmd+Q`, QWERTZ `Cmd+Z` works).
+    /// All Carbon HIToolbox / TIS API calls run EXCLUSIVELY on the main thread so background hotkey/key threads
+    /// (`Task.detached` / `DispatchQueue.global`) never hit macOS 14+ `dispatch_assert_queue_fail` (`SIGTRAP`).
+    private final class KeyboardLayoutCache: @unchecked Sendable {
+        static let shared = KeyboardLayoutCache()
+        private let lock = NSLock()
+        private var cachedSourceID: String?
+        private var charToKeyCode: [String: CGKeyCode] = [:]
+        private var hasLoaded: Bool = false
+        private var observer: NSObjectProtocol?
+
+        private init() {
+            observer = DistributedNotificationCenter.default().addObserver(
+                forName: NSNotification.Name(kTISNotifySelectedKeyboardInputSourceChanged as String),
+                object: nil,
+                queue: .main
+            ) { [weak self] _ in
+                self?.refreshOnMain()
+            }
+            if Thread.isMainThread {
+                refreshOnMain()
+            } else {
+                DispatchQueue.main.async { [weak self] in
+                    self?.refreshOnMain()
+                }
+            }
+        }
+
+        private func refreshOnMain() {
+            guard Thread.isMainThread else {
+                DispatchQueue.main.async { [weak self] in
+                    self?.refreshOnMain()
+                }
+                return
+            }
+            guard let source = TISCopyCurrentKeyboardLayoutInputSource()?.takeRetainedValue() else {
+                return
+            }
+            let sourceID: String = {
+                guard let ptr = TISGetInputSourceProperty(source, kTISPropertyInputSourceID) else { return "" }
+                return Unmanaged<CFString>.fromOpaque(ptr).takeUnretainedValue() as String
+            }()
+            if !sourceID.isEmpty, lock.withLock({ hasLoaded && cachedSourceID == sourceID }) {
+                return
+            }
+            guard let layoutDataPtr = TISGetInputSourceProperty(source, kTISPropertyUnicodeKeyLayoutData) else {
+                return
+            }
+            let cfData = Unmanaged<CFData>.fromOpaque(layoutDataPtr).takeUnretainedValue()
+            let table = Self.buildMapOnMain(from: cfData)
+            guard !table.isEmpty else { return }
+            lock.withLock {
+                cachedSourceID = sourceID
+                charToKeyCode = table
+                hasLoaded = true
+            }
+        }
+
+        func keyCode(forSingleCharacter ch: String) -> CGKeyCode? {
+            let low = ch.lowercased()
+            guard low.count == 1 else { return nil }
+
+            let snap: (loaded: Bool, code: CGKeyCode?) = lock.withLock {
+                (hasLoaded, charToKeyCode[low])
+            }
+            if snap.loaded {
+                return snap.code
+            }
+            if Thread.isMainThread {
+                refreshOnMain()
+                return lock.withLock { charToKeyCode[low] }
+            }
+            // Never call Carbon TIS off-main-thread; schedule main-thread prime and let caller fall back to ANSI once.
+            DispatchQueue.main.async { [weak self] in
+                self?.refreshOnMain()
+            }
+            return nil
+        }
+
+        static func buildMapOnMain(from layoutData: CFData) -> [String: CGKeyCode] {
+            guard Thread.isMainThread, let rawPtr = CFDataGetBytePtr(layoutData) else { return [:] }
+            let layoutPtr = UnsafeRawPointer(rawPtr).assumingMemoryBound(to: UCKeyboardLayout.self)
+            let keyboardType = UInt32(LMGetKbdType())
+            var map: [String: CGKeyCode] = [:]
+            // Scan standard printable virtual keycodes (0...50 covers all letters, digits, punctuation on ANSI/ISO/JIS).
+            for code in UInt16(0)...UInt16(50) {
+                var deadKeyState: UInt32 = 0
+                var chars = [UniChar](repeating: 0, count: 4)
+                var actualLen: Int = 0
+                let status = UCKeyTranslate(
+                    layoutPtr,
+                    code,
+                    UInt16(kUCKeyActionDisplay),
+                    0, // no modifiers (unshifted base layer)
+                    keyboardType,
+                    OptionBits(kUCKeyTranslateNoDeadKeysBit),
+                    &deadKeyState,
+                    chars.count,
+                    &actualLen,
+                    &chars
+                )
+                if status == noErr && actualLen == 1 {
+                    let s = String(utf16CodeUnits: chars, count: 1).lowercased()
+                    if map[s] == nil {
+                        map[s] = CGKeyCode(code)
+                    }
+                }
+            }
+            return map
+        }
+    }
+
     public static func keyCode(for name: String) -> CGKeyCode? {
+        let trimmed = name.lowercased().trimmingCharacters(in: .whitespacesAndNewlines)
+        if trimmed.count == 1,
+           let ch = trimmed.first,
+           ch.isASCII,
+           (ch.isLetter || ch.isNumber || "-=[];'`\\/,.".contains(ch)),
+           let layoutCode = KeyboardLayoutCache.shared.keyCode(forSingleCharacter: trimmed) {
+            return layoutCode
+        }
+        return ansiKeyCode(for: trimmed)
+    }
+
+    public static func ansiKeyCode(for name: String) -> CGKeyCode? {
         switch name.lowercased().trimmingCharacters(in: .whitespacesAndNewlines) {
         case "return", "enter", "kp_enter": return CGKeyCode(kVK_Return)
         case "tab": return CGKeyCode(kVK_Tab)

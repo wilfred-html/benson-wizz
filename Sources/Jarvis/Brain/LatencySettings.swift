@@ -1,52 +1,16 @@
 import Foundation
 
-/// Settings for the "send less when it is safe" rules. Read from UserDefaults directly so nonisolated prompt
-/// code can use them; `AppState` exposes the same keys for Settings toggles.
+/// The "send less when it is safe" rules. They used to be switches under Model & Keys > Show advanced; each is
+/// always on now (see `AutomaticBehaviour.swift`). Kept as one place nonisolated prompt code can read.
 public enum LatencySettings {
-    public static let skipNavigationScreenshotKey = "jarvis.skipNavigationScreenshot"
-    public static let dropEarlierCommandScreenshotsKey = "jarvis.dropEarlierCommandScreenshots"
-    public static let trimAccessibilityListKey = "jarvis.trimAccessibilityList"
-
-    static func bool(_ key: String, default fallback: Bool) -> Bool {
-        (UserDefaults.standard.object(forKey: key) as? Bool) ?? fallback
-    }
-
     /// First turn of "open <site or app> and ..." goes without a screenshot of the screen it is about to leave.
-    /// Default ON.
-    public static var skipNavigationScreenshot: Bool { bool(skipNavigationScreenshotKey, default: true) }
+    public static let skipNavigationScreenshot = true
 
-    /// A new command drops the screenshots of earlier commands from the history (their text stays). Default ON.
-    public static var dropEarlierCommandScreenshots: Bool { bool(dropEarlierCommandScreenshotsKey, default: true) }
+    /// A new command drops the screenshots of earlier commands from the history (their text stays).
+    public static let dropEarlierCommandScreenshots = true
 
-    /// Long accessibility lists are cut to the elements most relevant to the command. Default ON.
-    public static var trimAccessibilityList: Bool { bool(trimAccessibilityListKey, default: true) }
-}
-
-/// Toggles for the rules above, shown in Settings > Model & Keys > Show advanced (Speed and Screenshots).
-public extension AppState {
-    private func latencyBool(_ key: String, default fallback: Bool) -> Bool {
-        LatencySettings.bool(key, default: fallback)
-    }
-
-    private func setLatencyBool(_ value: Bool, key: String) {
-        objectWillChange.send()
-        UserDefaults.standard.set(value, forKey: key)
-    }
-
-    var skipNavigationScreenshot: Bool {
-        get { latencyBool(LatencySettings.skipNavigationScreenshotKey, default: true) }
-        set { setLatencyBool(newValue, key: LatencySettings.skipNavigationScreenshotKey) }
-    }
-
-    var dropEarlierCommandScreenshots: Bool {
-        get { latencyBool(LatencySettings.dropEarlierCommandScreenshotsKey, default: true) }
-        set { setLatencyBool(newValue, key: LatencySettings.dropEarlierCommandScreenshotsKey) }
-    }
-
-    var trimAccessibilityList: Bool {
-        get { latencyBool(LatencySettings.trimAccessibilityListKey, default: true) }
-        set { setLatencyBool(newValue, key: LatencySettings.trimAccessibilityListKey) }
-    }
+    /// Long accessibility lists are cut to the elements most relevant to the command.
+    public static let trimAccessibilityList = true
 }
 
 /// Picks which accessibility elements a long list shows the model. Elements keep their captured ids (the

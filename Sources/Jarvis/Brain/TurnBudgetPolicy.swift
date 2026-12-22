@@ -37,17 +37,20 @@ public enum TurnBudgetPolicy {
     }
 
     /// True at the current limit when the task is visibly still moving: the model wrote at least three different
-    /// progress lines in the last six turns and nothing looks stuck. A model that writes no progress line never
+    /// progress lines in the last six turns, real observable state (screen/URL/AX) changed, and nothing looks
+    /// stuck. A model that writes no progress line or merely varies progress text without changing state never
     /// earns an extension.
     public static func shouldExtend(
         turn: Int,
         limit: Int,
         progressNotes: [String],
         consecutiveFailedTurns: Int,
-        unchangedStreak: Int
+        unchangedStreak: Int,
+        hasRecentStateDelta: Bool = true
     ) -> Bool {
         guard turn >= limit, limit < hardCapTurns else { return false }
         guard consecutiveFailedTurns < 2, unchangedStreak < 2 else { return false }
+        guard hasRecentStateDelta else { return false }
         let recent = progressNotes.suffix(progressWindow).map(normalized).filter { !$0.isEmpty }
         return Set(recent).count >= minDistinctProgress
     }

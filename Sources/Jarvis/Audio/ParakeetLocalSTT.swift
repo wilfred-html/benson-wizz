@@ -39,7 +39,6 @@ private actor ParakeetModelWorker {
     private var loadGeneration: UInt64 = 0
     private var activeTranscriptions: Int = 0
     private var pendingUnload: Bool = false
-    private var appliedVocabularyKey: String = ""
 
     func isLoaded(version: AsrModelVersion) -> Bool {
         manager != nil && loadedVersion == version && !pendingUnload
@@ -58,7 +57,6 @@ private actor ParakeetModelWorker {
         }
         manager = newManager
         loadedVersion = version
-        appliedVocabularyKey = ""
     }
 
     func warmLoadIfInstalled(version: AsrModelVersion) async throws -> Bool {
@@ -75,29 +73,15 @@ private actor ParakeetModelWorker {
         return true
     }
 
-    func transcribePCM16(
-        _ pcm16k: [Int16],
-        version: AsrModelVersion,
-        vocabulary: [CustomVocabularyTerm] = [],
-        vocabularyKey: String = ""
-    ) async throws -> String? {
-        let samples = ParakeetLocalSTT.pcm16ToFloat(pcm16k)
-        return try await transcribe(
-            samples,
-            version: version,
-            vocabulary: vocabulary,
-            vocabularyKey: vocabularyKey
-        )
+    /// The whole result for 16 kHz samples: text, token timings and token confidences. No gain control and no
+    /// decode-time vocabulary (see `ParakeetLocalSTT.pcm16ToFloat` and the speech tests).
+    func transcribePCM16(_ pcm16k: [Int16], version: AsrModelVersion) async throws -> ASRResult? {
+        try await transcribe(ParakeetLocalSTT.pcm16ToFloat(pcm16k), version: version)
     }
 
-    /// Returns `nil` when the model is not cached/available on disk, or the raw transcript string
-    /// (possibly empty) when CoreML inference actually executed.
-    func transcribe(
-        _ samples: [Float],
-        version: AsrModelVersion,
-        vocabulary: [CustomVocabularyTerm] = [],
-        vocabularyKey: String = ""
-    ) async throws -> String? {
+    /// Returns `nil` when the model is not cached/available on disk, or the result (possibly with empty text)
+    /// when CoreML inference actually executed.
+    func transcribe(_ samples: [Float], version: AsrModelVersion) async throws -> ASRResult? {
         pendingUnload = false
         let mgr: AsrManager
         if let existing = manager, loadedVersion == version {
@@ -113,11 +97,6 @@ private actor ParakeetModelWorker {
             mgr = try await loadFromLocalCache(version: version)
         }
 
-        if version.isV3Family && activeTranscriptions == 0 && vocabularyKey != appliedVocabularyKey {
-            await mgr.setCustomVocabulary(vocabulary)
-            appliedVocabularyKey = vocabularyKey
-        }
-
         activeTranscriptions += 1
         do {
             var decoderState = try TdtDecoderState(decoderLayers: version.decoderLayers)
@@ -126,7 +105,7 @@ private actor ParakeetModelWorker {
             if pendingUnload && activeTranscriptions == 0 {
                 await performUnloadNow()
             }
-            return result.text
+            return result
         } catch {
             activeTranscriptions = max(0, activeTranscriptions - 1)
             if pendingUnload && activeTranscriptions == 0 {
@@ -154,8 +133,7 @@ private actor ParakeetModelWorker {
         if let existing = manager {
             manager = nil
             loadedVersion = nil
-            appliedVocabularyKey = ""
-            await existing.cleanup()
+                await existing.cleanup()
         }
     }
 
@@ -192,8 +170,7 @@ private actor ParakeetModelWorker {
             activeLoadVersion = nil
             manager = loaded
             loadedVersion = version
-            appliedVocabularyKey = ""
-            return loaded
+                return loaded
         } catch {
             if loadGeneration == gen {
                 activeLoadTask = nil
@@ -258,28 +235,17 @@ public final class ParakeetLocalSTT {
         asrVersion(for: activeChoice)
     }
 
-    /// Picks the best default Parakeet variant without forcing existing Ultra upgraders to re-download.
+    /// The voice pack for a first preferred language: English (v2) for English, Ultra for any other. A saved
+    /// choice and whatever happens to be downloaded no longer decide it (an English speaker kept Ultra that way);
+    /// `SpeechLanguagePlan.parakeetChoice` is the app's rule, and this is its language-only form.
     public nonisolated static func resolveDefaultChoice(
         savedRaw: String?,
         hasV2Cached: Bool,
         hasUltraCached: Bool,
         preferredLanguage: String?
     ) -> ParakeetModelChoice {
-        if let savedRaw, let saved = ParakeetModelChoice(rawValue: savedRaw) {
-            return saved
-        }
-        if hasUltraCached && !hasV2Cached {
-            return .multilingualUltra
-        }
-        if hasV2Cached {
-            return .englishV2
-        }
-        if let lang = preferredLanguage?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased(),
-           !lang.isEmpty,
-           !lang.hasPrefix("en") {
-            return .multilingualUltra
-        }
-        return .englishV2
+        let lang = preferredLanguage?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() ?? ""
+        return lang.isEmpty || lang.hasPrefix("en") ? .englishV2 : .multilingualUltra
     }
 
     private let worker = ParakeetModelWorker()
@@ -427,6 +393,43 @@ public final class ParakeetLocalSTT {
         }
     }
 
+    private var upgradeTask: Task<Void, Never>?
+
+    /// The voice pack follows the first preferred language (`SpeechLanguagePlan.parakeetChoice`). An English
+    /// speaker who only had Ultra keeps it while v2 downloads quietly in the background, then switches to v2. Nothing
+    /// is downloaded for someone who never installed a voice pack (setup and Settings offer it), and nothing happens
+    /// when the planned model is already in use.
+    public func upgradeToPlannedModelIfNeeded() {
+        let plan = SpeechLanguagePlan.current
+        guard plan.usesVoicePack, upgradeTask == nil, !AppState.shared.isParakeetDownloading else { return }
+        let hasV2 = Self.isModelDownloaded(.englishV2)
+        let hasUltra = Self.isModelDownloaded(.multilingualUltra)
+        let planned = plan.parakeetChoice(hasV2Cached: hasV2, hasUltraCached: hasUltra)
+        guard planned != Self.activeChoice else { return }
+        if Self.refreshDownloadedCache(for: planned) {
+            AppState.shared.appendLog("Voice pack: using \(planned.shortName) for \(plan.languageName)")
+            AppState.shared.parakeetModelChoice = planned
+            return
+        }
+        // Only replace a voice pack the person already chose to download.
+        guard Self.isModelDownloaded(Self.activeChoice) else { return }
+        let version = Self.asrVersion(for: planned)
+        AppState.shared.appendLog("Voice pack: downloading \(planned.shortName) for \(plan.languageName) in the background; \(Self.activeChoice.shortName) stays in use until it is ready")
+        upgradeTask = Task { @MainActor [weak self] in
+            defer { self?.upgradeTask = nil }
+            do {
+                _ = try await Task.detached(priority: .utility) {
+                    try await AsrModels.download(version: version)
+                }.value
+                guard !Task.isCancelled, Self.refreshDownloadedCache(for: planned) else { return }
+                AppState.shared.appendLog("Voice pack: \(planned.shortName) is ready")
+                AppState.shared.parakeetModelChoice = planned
+            } catch {
+                AppState.shared.appendLog("Voice pack: \(planned.shortName) download did not finish (\(error.localizedDescription)); \(Self.activeChoice.shortName) stays in use")
+            }
+        }
+    }
+
     /// Human-readable progress for the voice-pack download ("Downloading Parakeet v2: 42%").
     public nonisolated static func progressLabel(for phase: DownloadPhase, fraction: Double, name: String) -> String {
         let percent = Int((min(1.0, max(0.0, fraction)) * 100.0).rounded())
@@ -522,8 +525,47 @@ public final class ParakeetLocalSTT {
         AppState.shared.appendLog("\(choice.shortName) model removed from disk")
     }
 
+    /// One pass of the active voice pack over 16 kHz mono samples: the model's own text with every word's time
+    /// and token confidence. `nil` when the model is not installed, the clip is too short, or inference failed.
+    ///
+    /// The decoder is never biased with screen words or memory names: on 1,828 clips that turned first words into
+    /// fragments ("Cancel" into "Ancel") more often than it fixed names (the speech tests). Names are matched to
+    /// the screen after recognition instead (`ScreenEntitySnapper`).
+    public func transcribeDetailed(pcm16k: [Int16]) async -> LocalTranscription? {
+        let choice = Self.activeChoice
+        guard Self.isModelDownloaded(choice), pcm16k.count >= 3_200 else { return nil }
+        let clock = ContinuousClock()
+        let start = clock.now
+        let version = Self.asrVersion(for: choice)
+        do {
+            guard let result = try await worker.transcribePCM16(pcm16k, version: version) else {
+                Self.setDownloadedCache(false, for: choice)
+                return nil
+            }
+            if Self.activeChoice == choice {
+                AppState.shared.isParakeetLoadedInRAM = await worker.isLoaded(version: version)
+            }
+            let elapsed = start.duration(to: clock.now)
+            let ms = Int(Double(elapsed.components.seconds) * 1000.0 + Double(elapsed.components.attoseconds) / 1e15)
+            return LocalTranscription(
+                text: result.text.trimmingCharacters(in: .whitespacesAndNewlines),
+                words: LocalTranscription.words(from: result.tokenTimings ?? []),
+                minTokenConfidence: result.tokenTimings.flatMap { $0.map(\.confidence).min() },
+                latencyMs: ms,
+                engine: choice.shortName
+            )
+        } catch is CancellationError {
+            return nil
+        } catch {
+            AppState.shared.appendLog("Parakeet transcribe fallback: \(error.localizedDescription)")
+            return nil
+        }
+    }
+
     /// Transcribe a 16 kHz mono Int16 speech clip on-device via Parakeet CoreML ANE,
     /// distinguishing `.emptySilence` (model ran and produced empty output after cleanup) from `.unavailable`.
+    /// The wake word is only taken off the text here; commands go through `CommandTranscriber`, which cuts it out
+    /// of the audio.
     public func transcribeOutcome(
         pcm16k: [Int16],
         wakeWord: String,
@@ -533,69 +575,20 @@ public final class ParakeetLocalSTT {
         windowTitle: String? = nil,
         extraTerms: [String] = []
     ) async -> TranscriptionOutcome {
-        let choice = Self.activeChoice
-        guard Self.isModelDownloaded(choice), pcm16k.count >= 3_200 else {
-            return .unavailable
+        guard let pass = await transcribeDetailed(pcm16k: pcm16k) else { return .unavailable }
+        let cleaned = TranscriptHelpers.cleanRefinedTranscript(
+            pass.text,
+            wakeWord: wakeWord,
+            capturedViaWakeWord: capturedViaWakeWord
+        )
+        let low = cleaned.lowercased().trimmingCharacters(in: CharacterSet.punctuationCharacters.union(.whitespaces))
+        guard !low.isEmpty else {
+            return .emptySilence(latencyMs: pass.latencyMs)
         }
-
-        let clock = ContinuousClock()
-        let start = clock.now
-        let version = Self.asrVersion(for: choice)
-        let vocab: [CustomVocabularyTerm]
-        let vocabKey: String
-        if version.isV3Family {
-            vocab = Self.buildCustomVocabulary(
-                wakeWord: wakeWord,
-                memorySnippet: memorySnippet,
-                frontmostApp: frontmostApp,
-                windowTitle: windowTitle,
-                extraTerms: extraTerms
-            )
-            vocabKey = vocab.map { term in
-                let aliasPart = (term.aliases ?? []).joined(separator: ",")
-                return "\(term.textLowercased):\(aliasPart)"
-            }.joined(separator: "|")
-        } else {
-            vocab = []
-            vocabKey = ""
-        }
-
-        do {
-            // Convert PCM16 -> Float32 + AGC off @MainActor inside ParakeetModelWorker
-            guard let raw = try await worker.transcribePCM16(
-                pcm16k,
-                version: version,
-                vocabulary: vocab,
-                vocabularyKey: vocabKey
-            ) else {
-                Self.setDownloadedCache(false, for: choice)
-                return .unavailable
-            }
-            if Self.activeChoice == choice {
-                AppState.shared.isParakeetLoadedInRAM = await worker.isLoaded(version: version)
-            }
-            let elapsed = start.duration(to: clock.now)
-            let ms = Int(Double(elapsed.components.seconds) * 1000.0 + Double(elapsed.components.attoseconds) / 1e15)
-            let cleaned = CloudSTTClient.cleanCloudTranscript(
-                raw,
-                wakeWord: wakeWord,
-                capturedViaWakeWord: capturedViaWakeWord
-            )
-            let low = cleaned.lowercased().trimmingCharacters(in: CharacterSet.punctuationCharacters.union(.whitespaces))
-            guard !low.isEmpty else {
-                return .emptySilence(latencyMs: ms)
-            }
-            return .text(cleaned, latencyMs: ms)
-        } catch is CancellationError {
-            return .unavailable
-        } catch {
-            AppState.shared.appendLog("Parakeet transcribe fallback: \(error.localizedDescription)")
-            return .unavailable
-        }
+        return .text(cleaned, latencyMs: pass.latencyMs)
     }
 
-    /// Transcribe a 16 kHz mono Int16 speech clip on-device via Parakeet Ultra CoreML ANE.
-    /// Applies a tight curated decode-time custom vocabulary (wake word, apps, redacted memory names) by default.
+    /// Transcribe a 16 kHz mono Int16 speech clip on-device with the voice pack.
     /// Returns `nil` if the model is not installed, returns empty silence, or fails.
     public func transcribe(
         pcm16k: [Int16],
@@ -857,17 +850,22 @@ public final class ParakeetLocalSTT {
         return max(1.0, min(maxGain, min(desiredGain, ceilingGain)))
     }
 
-    /// Convert 16 kHz mono Int16 PCM into normalized `[-1, 1]` Float32 samples ready for Parakeet TDT:
-    /// - Applies percentile-based Automatic Gain Normalization + soft clipping (target `-18 dBFS` RMS, max `+21.6 dB`)
-    ///   so quiet / relaxed desk-distance speech reaches Parakeet cleanly even when a keyboard click spikes a sample!
-    /// - Caps at 15.0s (`240_000` samples) so inference always runs in a single fast ANE pass.
+    /// Longest clip handed to Parakeet: the whole recognition ring. FluidAudio splits audio longer than one
+    /// 15 s model window itself, so a long command is no longer cut to its last 15 s.
+    public nonisolated static let maxRecognitionSamples = 600_000
+
+    /// Convert 16 kHz mono Int16 PCM into `[-1, 1]` Float32 samples for Parakeet TDT, as the owner's dictation
+    /// recipe hands them over:
+    /// - No gain control. Parakeet normalizes its own features, and the boost Benson used to apply cost up to
+    ///   1 point of word error rate on the measured clips (the speech tests). Samples are only clipped to range.
     /// - Appends 100 ms trailing silence so the TDT decoder flushes final syllables cleanly.
     /// - Pads short utterances (< 1.15s) to `minSampleCount` so crisp commands ("open X") never hit `invalidAudioData`.
+    /// - Keeps the newest `maxSampleCount` samples of anything longer.
     public nonisolated static func pcm16ToFloat(
         _ samples: [Int16],
         minSampleCount: Int = 18_400,
         trailingSilenceSamples: Int = 1_600,
-        maxSampleCount: Int = 240_000
+        maxSampleCount: Int = maxRecognitionSamples
     ) -> [Float] {
         guard !samples.isEmpty else { return [] }
         let usableMax = max(1, maxSampleCount - max(0, trailingSilenceSamples))
@@ -881,7 +879,6 @@ public final class ParakeetLocalSTT {
         var scale: Float = 1.0 / 32768.0
         var lo: Float = -1.0
         var hi: Float = 1.0
-        var maxAbs: Float = 0
 
         out.withUnsafeMutableBufferPointer { dstBuf in
             guard let dstPtr = dstBuf.baseAddress else { return }
@@ -891,41 +888,8 @@ public final class ParakeetLocalSTT {
                 vDSP_vflt16(srcPtr, 1, dstPtr, 1, n)
                 vDSP_vsmul(dstPtr, 1, &scale, dstPtr, 1, n)
                 vDSP_vclip(dstPtr, 1, &lo, &hi, dstPtr, 1, n)
-                vDSP_maxmgv(dstPtr, 1, &maxAbs, n)
-            }
-
-            // Boost quiet speech cleanly to ~-18 dBFS (ignoring single-sample clicks; never amplifying dead silence)
-            if maxAbs > 0.0015 {
-                let bins = 1024
-                var histogram = [Int](repeating: 0, count: bins)
-                var activeSqSum: Double = 0
-                var activeCount = 0
-                for k in 0..<count {
-                    let v = dstPtr[k]
-                    let a = abs(v)
-                    if a > 0.0015 {
-                        activeSqSum += Double(v) * Double(v)
-                        activeCount += 1
-                        let b = min(bins - 1, Int(a * Float(bins)))
-                        histogram[b] += 1
-                    }
-                }
-                if activeCount > 0 {
-                    let activeRMS = Float(sqrt(activeSqSum / Double(activeCount)))
-                    let gain = computeRobustGain(
-                        activeRMS: activeRMS,
-                        histogram: histogram,
-                        activeCount: activeCount
-                    )
-                    if gain > 1.02 {
-                        for k in 0..<count {
-                            dstPtr[k] = softClip(dstPtr[k] * gain)
-                        }
-                    }
-                }
             }
         }
-
         return out
     }
 }

@@ -199,11 +199,18 @@ public final class ActionJournal {
 /// - Written atomically with `0600` permissions (owner-only).
 public final class JarvisMemoryStore: @unchecked Sendable {
     public static let shared = JarvisMemoryStore()
+    public static let isOnKey = "jarvis.usesMemory"
 
     private let lock = NSLock()
     private let fileURL: URL
+    /// The switch in Settings. Off: nothing is added to the file, and it is not read for any request.
+    public let isOn: @Sendable () -> Bool
 
-    public init(fileURL: URL? = nil) {
+    public init(
+        fileURL: URL? = nil,
+        isOn: @escaping @Sendable () -> Bool = { UserDefaults.standard.object(forKey: JarvisMemoryStore.isOnKey) as? Bool ?? true }
+    ) {
+        self.isOn = isOn
         if let fileURL {
             self.fileURL = fileURL
         } else {
@@ -239,7 +246,8 @@ public final class JarvisMemoryStore: @unchecked Sendable {
 
     /// Returns trimmed memory markdown if non-empty (capped to 1800 chars for prompt-cache compactness), else `nil` (0 tokens).
     public func loadPromptSnippet() -> String? {
-        lock.withLock {
+        guard isOn() else { return nil }
+        return lock.withLock {
             guard FileManager.default.fileExists(atPath: fileURL.path),
                   let raw = try? String(contentsOf: fileURL, encoding: .utf8) else {
                 return nil
@@ -257,6 +265,7 @@ public final class JarvisMemoryStore: @unchecked Sendable {
     /// Append a Privacy-Shield-redacted fact bullet to `memory.md`.
     @discardableResult
     public func appendBullet(_ rawFact: String) -> String? {
+        guard isOn() else { return nil }
         let cleaned = PrivacyRedactor.redactText(rawFact)
             .replacingOccurrences(of: "\n", with: " ")
             .trimmingCharacters(in: .whitespacesAndNewlines)

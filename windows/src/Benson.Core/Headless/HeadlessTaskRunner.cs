@@ -182,7 +182,7 @@ public static class HeadlessTaskRunner
                         log?.Invoke($"Declined a step that needs confirmation: {summary}");
                         state.AppendLog($"Headless run declined confirmation: {summary}");
                         // Resolve off the property-change callback so the gate is never re-entered mid-update.
-                        _ = Task.Run(() => safety.ResolveConfirmation(false, false, p => state.PendingConfirmation = p));
+                        _ = Task.Run(() => safety.ResolveConfirmation(false, p => state.PendingConfirmation = p));
                     }
                     break;
                 case nameof(AppState.ReplyText):

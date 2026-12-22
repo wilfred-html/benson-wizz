@@ -1,91 +1,18 @@
 import AppKit
 import ApplicationServices
+import BrowserBridgeKit
 import Carbon
 import Foundation
 import os
 
 /// Shared Privacy Shield app-matching policy used across Accessibility, ScreenCaptureKit, OCR, and SafetyGate.
+/// The app lists come from `Resources/Shared/privacy-apps.json` (see `PrivacyAppList`), shared with Windows and Linux.
 public enum PrivacyAppPolicy {
-    public static let sensitiveBundlePrefixes: [String] = [
-        // macOS system security & built-in password / keychain apps
-        "com.apple.securityagent",
-        "com.apple.localauthentication.uiagent",
-        "com.apple.coreservicesuiagent",
-        "com.apple.passwords",
-        "com.apple.keychainaccess",
-        "passwords",
-        "keychain access",
-        // Password managers, passkeys, authenticators & private apps (parity with Windows PrivacyAppPolicy)
-        "1password",
-        "1password7",
-        "1password8",
-        "onepassword",
-        "com.1password",
-        "com.agilebits.onepassword",
-        "com.agilebits.onepassword4",
-        "com.agilebits.onepassword7",
-        "bitwarden",
-        "com.bitwarden",
-        "keepass",
-        "keepass2",
-        "keepassxc",
-        "org.keepassxc",
-        "dashlane",
-        "com.dashlane",
-        "lastpass",
-        "com.lastpass",
-        "protonpass",
-        "proton pass",
-        "me.proton.pass",
-        "ch.protonmail.pass",
-        "protonmail",
-        "proton mail",
-        "ch.protonmail",
-        "me.proton.mail",
-        "tutanota",
-        "tuta",
-        "de.tutao.tutanota",
-        "enpass",
-        "in.sinew.enpass",
-        "roboform",
-        "com.siber.roboform",
-        "nordpass",
-        "com.nordpass",
-        "keeper",
-        "keeperpasswordmanager",
-        "com.callpod.keeper",
-        "icloudpasswords",
-        "icloud passwords",
-        "authy",
-        "com.authy",
-        "com.twilio.authy",
-        "ente_auth",
-        "ente auth",
-        "io.ente.auth",
-        "yubico authenticator",
-        "com.yubico.yubioath",
-        "pwsafe",
-        "passwordsafe",
-        "strongbox",
-        "com.strongboxsafe",
-        "macpass",
-        "com.hicknhacksoftware.macpass",
-        "secrets",
-        "com.outercorner.secrets",
-        "signal",
-        "org.whispersystems.signal-desktop",
-        // Crypto wallets & hardware wallet companions
-        "ledger live",
-        "com.ledger.live",
-        "trezor suite",
-        "io.trezor.trezorsuite",
-        "exodus",
-        "com.exodus",
-        "phantom",
-        "app.phantom",
-        "electrum",
-        "org.electrum"
-    ]
+    /// Password managers, authenticators, private messengers and mail, keyrings and crypto wallets.
+    public static let sensitiveBundlePrefixes: [String] = PrivacyAppList.active.sensitiveApps
+
+    /// macOS security prompts Benson never reads or drives, even with Privacy Shield off.
+    public static let systemSecurityBundleIDs: Set<String> = PrivacyAppList.active.systemPrompts
 
     public static func isSystemSecurityOrSelf(bundleID: String) -> Bool {
         let low = bundleID.lowercased()
@@ -93,10 +20,7 @@ public enum PrivacyAppPolicy {
         if let selfID = Bundle.main.bundleIdentifier?.lowercased(), !selfID.isEmpty, low == selfID {
             return true
         }
-        return low == "com.apple.securityagent"
-            || low == "com.apple.localauthentication.uiagent"
-            || low == "com.apple.coreservicesuiagent"
-            || low == "com.apple.keychainaccess"
+        return systemSecurityBundleIDs.contains(low)
     }
 
     private static func normalizePolicyIdentifier(_ raw: String) -> String {
@@ -119,6 +43,18 @@ public enum PrivacyAppPolicy {
     }
 
     public static func isPrivacyBlocked(
+        appName: String,
+        bundleID: String,
+        userExcludedApps: Set<String>
+    ) -> Bool {
+        // A browser whose front tab shows a bank, payment or password manager site (or a site the user hides)
+        // is hidden like an app for as long as it shows it.
+        isPrivacyBlockedAsApp(appName: appName, bundleID: bundleID, userExcludedApps: userExcludedApps)
+            || SensitiveSiteGuard.shared.isHiding(appName: appName, bundleID: bundleID)
+    }
+
+    /// True when the app itself is hidden (the user's list or the built-in one), whatever site its front tab shows.
+    public static func isPrivacyBlockedAsApp(
         appName: String,
         bundleID: String,
         userExcludedApps: Set<String>
@@ -158,6 +94,8 @@ public struct AXNodeSnapshot: Sendable, Codable {
     public let isEnabled: Bool?
     public let isSelected: Bool?
     public let isExpanded: Bool?
+    /// Optional row/card/fieldset label distinguishing duplicate controls (e.g., "Billing address").
+    public let context: String?
 
     public init(
         id: Int,
@@ -171,7 +109,8 @@ public struct AXNodeSnapshot: Sendable, Codable {
         isFocused: Bool = false,
         isEnabled: Bool? = nil,
         isSelected: Bool? = nil,
-        isExpanded: Bool? = nil
+        isExpanded: Bool? = nil,
+        context: String? = nil
     ) {
         self.id = id
         self.role = role
@@ -185,10 +124,11 @@ public struct AXNodeSnapshot: Sendable, Codable {
         self.isEnabled = isEnabled
         self.isSelected = isSelected
         self.isExpanded = isExpanded
+        self.context = context
     }
 
     private enum CodingKeys: String, CodingKey {
-        case id, role, title, value, x, y, w, h, isFocused, isEnabled, isSelected, isExpanded
+        case id, role, title, value, x, y, w, h, isFocused, isEnabled, isSelected, isExpanded, context
     }
 
     public init(from decoder: Decoder) throws {
@@ -205,6 +145,7 @@ public struct AXNodeSnapshot: Sendable, Codable {
         isEnabled = try c.decodeIfPresent(Bool.self, forKey: .isEnabled)
         isSelected = try c.decodeIfPresent(Bool.self, forKey: .isSelected)
         isExpanded = try c.decodeIfPresent(Bool.self, forKey: .isExpanded)
+        context = try c.decodeIfPresent(String.self, forKey: .context)
     }
 
     public var center: CGPoint {
@@ -230,6 +171,10 @@ public struct AXNodeSnapshot: Sendable, Codable {
             return " val=\"\(safeV.prefix(40))\""
         }()
         var statePart = ""
+        if let ctx = context?.trimmingCharacters(in: .whitespacesAndNewlines), !ctx.isEmpty {
+            let safeCtx = redactSecrets ? PrivacyRedactor.redactText(ctx) : ctx
+            statePart += " [in \(safeCtx.prefix(40))]"
+        }
         if isFocused { statePart += " *focused" }
         if isEnabled == false { statePart += " [disabled]" }
         if isSelected == true { statePart += " [selected]" }
@@ -272,6 +217,41 @@ public struct DesktopContextSnapshot: Sendable {
     /// Bounding boxes of any AXSecureTextField password inputs so Privacy Shield masks them locally.
     public let secureFieldRects: [CGRect]
     public let elapsedMs: Int
+    /// Non-interactive headings, row labels, and static text anchors indexed outside the interactive element cap
+    /// so `TargetResolver.bestMatch(near:)` resolves phrases like `press {label: "Edit", near: "Billing address"}`.
+    public let staticAnchors: [AXNodeSnapshot]
+    /// Optional WebMCP tools discovered by the browser extension on the active page.
+    public let webMCPTools: [WebMCPTool]
+    /// True when the page's interactive elements came directly from the Benson MV3 browser extension.
+    public let fromBrowserExtension: Bool
+
+    public init(
+        appName: String,
+        bundleID: String,
+        pid: pid_t,
+        windowTitle: String,
+        windowFrame: CGRect,
+        screenSize: CGSize,
+        elements: [AXNodeSnapshot],
+        secureFieldRects: [CGRect],
+        elapsedMs: Int,
+        staticAnchors: [AXNodeSnapshot] = [],
+        webMCPTools: [WebMCPTool] = [],
+        fromBrowserExtension: Bool = false
+    ) {
+        self.appName = appName
+        self.bundleID = bundleID
+        self.pid = pid
+        self.windowTitle = windowTitle
+        self.windowFrame = windowFrame
+        self.screenSize = screenSize
+        self.elements = elements
+        self.secureFieldRects = secureFieldRects
+        self.elapsedMs = elapsedMs
+        self.staticAnchors = staticAnchors
+        self.webMCPTools = webMCPTools
+        self.fromBrowserExtension = fromBrowserExtension
+    }
 
     public var isVisuallyOpaque: Bool {
         elements.count < 4
@@ -299,7 +279,12 @@ public struct DesktopContextSnapshot: Sendable {
         if elements.isEmpty {
             lines.append("AX Elements: NONE (opaque/canvas UI — request screenshot if clicking needed)")
         } else {
-            let coordNote = hasImageProjection ? "coords in attached screenshot px" : "logical pts"
+            let coordNote: String = {
+                guard let enc = imageEncodedSize, hasImageProjection else { return "logical pts" }
+                if enc.width <= 1.0 && enc.height <= 1.0 { return "normalized 0.0-1.0" }
+                if Int(enc.width.rounded()) == 1000 && Int(enc.height.rounded()) == 1000 { return "normalized 0-1000" }
+                return "coords in attached screenshot px"
+            }()
             let shown: [AXNodeSnapshot] = relevantTo == nil
                 ? elements
                 : AXPromptTrim.select(
@@ -316,6 +301,13 @@ public struct DesktopContextSnapshot: Sendable {
             for el in shown {
                 lines.append("  \(el.compactLine(redactSecrets: redactSecrets, imageLogicalBounds: imageLogicalBounds, imageEncodedSize: imageEncodedSize))")
             }
+        }
+        if !webMCPTools.isEmpty {
+            let toolList = webMCPTools.prefix(12).map { tool -> String in
+                let desc = tool.description?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+                return desc.isEmpty ? tool.name : "\(tool.name) (\(desc.prefix(60)))"
+            }.joined(separator: ", ")
+            lines.append("Page WebMCP Tools: \(redactSecrets ? PrivacyRedactor.redactText(toolList) : toolList)")
         }
         return lines.joined(separator: "\n")
     }
@@ -494,6 +486,7 @@ public final class AccessibilityEngine: @unchecked Sendable {
     private let lock = NSLock()
     private var elementCache: [Int: AXUIElement] = [:]
     private var snapshotCache: [Int: AXNodeSnapshot] = [:]
+    private var anchorCache: [AXNodeSnapshot] = []
     private var webElementIDs: Set<Int> = []
     private var enhancedPIDs: Set<pid_t> = []
     private var menuBarCache: (pid: pid_t, expiresAt: CFAbsoluteTime, items: [CachedMenuItem])?
@@ -649,7 +642,7 @@ public final class AccessibilityEngine: @unchecked Sendable {
     }
 
     public func captureFrontmostSnapshot(
-        maxElements: Int = 90,
+        maxElements: Int = 140,
         maxDepth: Int = 9,
         excludedAppNames: Set<String> = [],
         privacyShieldEnabled: Bool = true
@@ -685,7 +678,9 @@ public final class AccessibilityEngine: @unchecked Sendable {
             lock.lock()
             self.elementCache = [:]
             self.snapshotCache = [:]
+            self.anchorCache = []
             self.webElementIDs = []
+            BrowserPageAgent.shared.replace(with: nil)
             lock.unlock()
             return DesktopContextSnapshot(
                 appName: appName,
@@ -714,17 +709,23 @@ public final class AccessibilityEngine: @unchecked Sendable {
             )
         }
 
+        // With Benson's browser extension connected in this browser, the page lists its own controls (read in
+        // parallel with the walk below), so the walk skips the browser's accessibility tree for the page.
+        let pendingPage = BrowserPageAgent.shared.beginSnapshot(pid: pid, maxElements: maxElements)
+        let isChromiumBrowser = Self.looksLikeChromiumBrowser(bundleID: bundleID, appName: appName)
+
         let appEl = AXUIElementCreateApplication(pid)
         // Strictly bound per-IPC AX timeout (0.25s vs macOS's 6.0s default!) so a heavy loading Chromium/Electron tab
         // like chess.com or YouTube can NEVER freeze perception for 5–10+ seconds!
         AXUIElementSetMessagingTimeout(appEl, 0.25)
         // Enable Chrome/Electron AX tree once per PID instead of repeating IPC on every turn.
-        // For Electron apps, prefer `AXManualAccessibility` first (avoids VoiceOver layout/animation quirks),
-        // falling back to `AXEnhancedUserInterface` only on failure.
+        // Skip setting AXEnhancedUserInterface on Chromium browsers when the MV3 browser extension is already
+        // covering the tab (avoids Chrome AX tree materialization overhead and the 820 ms double-walk penalty).
         let isElectron = Self.looksLikeElectronApp(bundleID: bundleID, bundleURL: frontApp.bundleURL)
         let alreadyEnhanced = lock.withLock { enhancedPIDs.contains(pid) }
         var didNewlyEnhance = false
-        if !alreadyEnhanced {
+        func enableEnhancedAXIfNeeded() {
+            if lock.withLock({ enhancedPIDs.contains(pid) }) { return }
             let wasAlreadyTrue = isEnhancedUIEnabled(on: appEl)
                 || (isElectron && isBoolAttrTrue(on: appEl, attr: "AXManualAccessibility"))
             var activated = wasAlreadyTrue
@@ -754,6 +755,9 @@ public final class AccessibilityEngine: @unchecked Sendable {
                 }
                 didNewlyEnhance = !wasAlreadyTrue
             }
+        }
+        if !alreadyEnhanced && !(pendingPage != nil && isChromiumBrowser) {
+            enableEnhancedAXIfNeeded()
         }
 
         var windowObj: CFTypeRef?
@@ -787,21 +791,26 @@ public final class AccessibilityEngine: @unchecked Sendable {
             : CGRect(origin: .zero, size: screenSize).insetBy(dx: -120, dy: -120)
 
         var nodes: [AXNodeSnapshot] = []
+        var staticAnchors: [AXNodeSnapshot] = []
         var secureRects: [CGRect] = []
         var newCache: [Int: AXUIElement] = [:]
         var newSnaps: [Int: AXNodeSnapshot] = [:]
         var newWebIDs: Set<Int> = []
         var nextId = 1
+        var nextAnchorId = -1
         var visited = 0
         var chromeNodesAdded = 0
         var foundWebContent = false
         var pressActionChecks = 0
-        let maxPressActionChecks = maxElements <= 30 ? min(30, maxElements) : 90
-        let maxChromeNodes = 6
-        let maxVisited = 750
-        let maxRawDepth = 40
-        var walkDeadline = CFAbsoluteTimeGetCurrent() + 0.22
+        let maxPressActionChecks = maxElements <= 30 ? min(30, maxElements) : 110
+        let maxChromeNodes = 18
+        let maxVisited = 2500
+        let maxStaticAnchors = 120
+        let maxRawDepth = 48
+        var walkDeadline = CFAbsoluteTimeGetCurrent() + 0.24
         let staticAttrs = AXStaticAttrs.shared
+        var skipWebAreas = pendingPage != nil
+        var webAreaFrames: [CGRect] = []
 
         struct WalkItem {
             let el: AXUIElement
@@ -1039,6 +1048,15 @@ public final class AccessibilityEngine: @unchecked Sendable {
                 let subrole = attrs[base + 0] as? String ?? ""
                 let effectiveRole = subrole.isEmpty ? role : "\(role)/\(subrole)"
 
+                if skipWebAreas && role == "AXWebArea" {
+                    if let area = Self.extractFrame(posRaw: attrs[base + 5], sizeRaw: attrs[base + 6]),
+                       area.width >= 1, area.height >= 1 {
+                        webAreaFrames.append(area)
+                    }
+                    foundWebContent = true
+                    continue
+                }
+
                 // Detect macOS password / secure text fields so Privacy Shield masks them before screenshot upload!
                 if subrole == "AXSecureTextField" || role == "AXSecureTextField" {
                     if let frame = Self.extractFrame(posRaw: attrs[base + 5], sizeRaw: attrs[base + 6]),
@@ -1071,13 +1089,58 @@ public final class AccessibilityEngine: @unchecked Sendable {
                     return visibleClipRect.intersects(frame)
                 }()
 
-                // Include pressable AXGroup / AXStaticText / AXImage controls (common in React, Electron, Slack, Notion, VS Code)
+                // Aggregate direct child AXStaticText for unlabeled interactive controls (e.g., Electron/SwiftUI
+                // buttons whose text lives on a child AXStaticText node rather than kAXTitleAttribute).
+                if isInteractive && title.isEmpty && !skippedChildrenFetch {
+                    if let kids = childrenRaw as? [AXUIElement], !kids.isEmpty {
+                        var childTexts: [String] = []
+                        for child in kids.prefix(6) {
+                            AXUIElementSetMessagingTimeout(child, 0.06)
+                            let cAttrs = multiAttrs(child, staticAttrs.hitTestAttrs, count: staticAttrs.hitTestCount)
+                            if let txt = Self.firstNonEmptyStrings(cAttrs[1], cAttrs[4], cAttrs[2], cAttrs[3]), !txt.isEmpty {
+                                childTexts.append(txt)
+                                if childTexts.count >= 2 { break }
+                            }
+                        }
+                        if !childTexts.isEmpty {
+                            title = childTexts.joined(separator: " ").trimmingCharacters(in: .whitespacesAndNewlines)
+                        }
+                    }
+                }
+
+                // Index visible non-interactive headings, static text, and row labels separately outside the
+                // interactive element cap so `press {label: "Edit", near: "Billing address"}` finds its anchor!
+                if !isInteractive && !isTextRole && isVisibleNonZero,
+                   let frame,
+                   staticAnchors.count < maxStaticAnchors,
+                   (role == (kAXStaticTextRole as String) || role == "AXHeading" || subrole == "AXHeading") {
+                    var anchorText = title
+                    if anchorText.isEmpty && role == (kAXStaticTextRole as String) {
+                        anchorText = stringAttr(el, kAXValueAttribute)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+                    }
+                    if anchorText.count >= 2 && anchorText.count <= 140 {
+                        staticAnchors.append(AXNodeSnapshot(
+                            id: nextAnchorId,
+                            role: role.replacingOccurrences(of: "AX", with: ""),
+                            title: anchorText,
+                            value: nil,
+                            x: Int(frame.origin.x),
+                            y: Int(frame.origin.y),
+                            w: Int(frame.width),
+                            h: Int(frame.height)
+                        ))
+                        nextAnchorId -= 1
+                    }
+                }
+
+                // Defer `AXUIElementCopyActionNames` IPC strictly to plausible pressable candidates
+                // (reasonable click-target size and already carrying a title or static text value).
                 if !isInteractive && !isTextRole,
                    isVisibleNonZero,
                    Self.potentiallyPressableRoles.contains(role),
-                   let frame, frame.width <= 900, frame.height <= 240,
+                   let frame, frame.width >= 12, frame.width <= 700, frame.height >= 12, frame.height <= 180,
                    pressActionChecks < maxPressActionChecks {
-                    if !title.isEmpty || role == (kAXStaticTextRole as String) {
+                    if !title.isEmpty || (role == (kAXStaticTextRole as String) && frame.height <= 64) {
                         pressActionChecks += 1
                         if supportsPressAction(el) {
                             if title.isEmpty && role == (kAXStaticTextRole as String) {
@@ -1142,11 +1205,17 @@ public final class AccessibilityEngine: @unchecked Sendable {
                     }
                 }
 
-                // Skip recursion into leaf roles and capped toolbar chrome
+                // Skip recursion into leaf roles, capped toolbar chrome, and off-screen container subtrees.
                 if skippedChildrenFetch || Self.nonRecursiveLeafRoles.contains(role) {
                     continue
                 }
                 if role == "AXToolbar" && chromeNodesAdded >= maxChromeNodes {
+                    continue
+                }
+                if !nowInOverlay && item.rawDepth > 0,
+                   let frame, frame.width >= 8, frame.height >= 8,
+                   !visibleClipRect.intersects(frame),
+                   (Self.wrapperGroupRoles.contains(role) || Self.scrollableContainerRoles.contains(role) || role == "AXWebArea") {
                     continue
                 }
 
@@ -1201,10 +1270,12 @@ public final class AccessibilityEngine: @unchecked Sendable {
         runBFS()
 
         // Newly enhanced Chromium/Electron PIDs can take 40–180 ms to materialize their AXWebArea subtree after
-        // enabling accessibility; poll briefly (up to ~200 ms in 40 ms steps) whenever `!foundWebContent`.
-        if didNewlyEnhance && !foundWebContent {
-            let pollDeadline = CFAbsoluteTimeGetCurrent() + 0.20
+        // enabling accessibility; poll briefly (up to ~160 ms in 40 ms steps) whenever `!foundWebContent` and
+        // NOT skipping web areas for the browser extension.
+        if didNewlyEnhance && !foundWebContent && !skipWebAreas {
+            let pollDeadline = CFAbsoluteTimeGetCurrent() + 0.16
             var bestNodes = nodes
+            var bestAnchors = staticAnchors
             var bestSecure = secureRects
             var bestCache = newCache
             var bestSnaps = newSnaps
@@ -1213,11 +1284,13 @@ public final class AccessibilityEngine: @unchecked Sendable {
             while !foundWebContent && CFAbsoluteTimeGetCurrent() < pollDeadline {
                 usleep(40_000)
                 nodes.removeAll(keepingCapacity: true)
+                staticAnchors.removeAll(keepingCapacity: true)
                 secureRects.removeAll(keepingCapacity: true)
                 newCache.removeAll(keepingCapacity: true)
                 newSnaps.removeAll(keepingCapacity: true)
                 newWebIDs.removeAll(keepingCapacity: true)
                 nextId = 1
+                nextAnchorId = -1
                 visited = 0
                 chromeNodesAdded = 0
                 pressActionChecks = 0
@@ -1225,6 +1298,7 @@ public final class AccessibilityEngine: @unchecked Sendable {
                 runBFS()
                 if foundWebContent || nodes.count >= bestNodes.count {
                     bestNodes = nodes
+                    bestAnchors = staticAnchors
                     bestSecure = secureRects
                     bestCache = newCache
                     bestSnaps = newSnaps
@@ -1232,16 +1306,56 @@ public final class AccessibilityEngine: @unchecked Sendable {
                 }
             }
             nodes = bestNodes
+            staticAnchors = bestAnchors
             secureRects = bestSecure
             newCache = bestCache
             newSnaps = bestSnaps
             newWebIDs = bestWebIDs
         }
 
+        var mergedPage: BrowserPageAgent.MergedPage?
+        var webMCPTools: [WebMCPTool] = []
+        if let pendingPage {
+            mergedPage = BrowserPageAgent.shared.finishSnapshot(
+                pendingPage,
+                windowFrame: hasFocusedWindow ? windowFrame : .zero,
+                webAreas: webAreaFrames,
+                firstID: nextId
+            )
+            if let page = mergedPage {
+                nodes.append(contentsOf: page.nodes)
+                staticAnchors.append(contentsOf: page.anchors)
+                secureRects.append(contentsOf: page.secureRects)
+                webMCPTools = page.webMCPTools
+                for node in page.nodes { newSnaps[node.id] = node }
+            } else if !webAreaFrames.isEmpty {
+                // The page did not answer in time or refused: enable Chrome AX now if needed and read the browser's tree.
+                if isChromiumBrowser {
+                    enableEnhancedAXIfNeeded()
+                }
+                nodes.removeAll(keepingCapacity: true)
+                staticAnchors.removeAll(keepingCapacity: true)
+                secureRects.removeAll(keepingCapacity: true)
+                newCache.removeAll(keepingCapacity: true)
+                newSnaps.removeAll(keepingCapacity: true)
+                newWebIDs.removeAll(keepingCapacity: true)
+                nextId = 1
+                nextAnchorId = -1
+                visited = 0
+                chromeNodesAdded = 0
+                pressActionChecks = 0
+                walkDeadline = CFAbsoluteTimeGetCurrent() + 0.22
+                skipWebAreas = false
+                runBFS()
+            }
+        }
+
         lock.lock()
         self.elementCache = newCache
         self.snapshotCache = newSnaps
+        self.anchorCache = staticAnchors
         self.webElementIDs = newWebIDs
+        BrowserPageAgent.shared.replace(with: mergedPage)
         lock.unlock()
 
         let elapsed = start.duration(to: clock.now)
@@ -1256,7 +1370,10 @@ public final class AccessibilityEngine: @unchecked Sendable {
             screenSize: screenSize,
             elements: nodes,
             secureFieldRects: secureRects,
-            elapsedMs: ms
+            elapsedMs: ms,
+            staticAnchors: staticAnchors,
+            webMCPTools: webMCPTools,
+            fromBrowserExtension: mergedPage != nil
         )
     }
 
@@ -1340,6 +1457,11 @@ public final class AccessibilityEngine: @unchecked Sendable {
         lock.withLock { snapshotCache.values.sorted { $0.id < $1.id } }
     }
 
+    /// Non-interactive headings / static text anchors from the most recent snapshot for `TargetResolver(near:)`.
+    public func cachedAnchors() -> [AXNodeSnapshot] {
+        lock.withLock { anchorCache }
+    }
+
     /// Return the cached OS-level AX snapshot for `id` so SafetyGate checks real element titles, not LLM claims.
     public func cachedNode(id: Int) -> AXNodeSnapshot? {
         lock.withLock { snapshotCache[id] }
@@ -1347,6 +1469,7 @@ public final class AccessibilityEngine: @unchecked Sendable {
 
     /// The current value of a cached element ("on"/"off" for switches and checkboxes), read live.
     public func liveValue(id: Int) -> String? {
+        if case .some(let pageValue) = BrowserPageAgent.shared.liveValue(id: id) { return pageValue }
         lock.lock()
         let el = elementCache[id]
         let role = snapshotCache[id]?.role ?? ""
@@ -1380,6 +1503,103 @@ public final class AccessibilityEngine: @unchecked Sendable {
                 AXUIElementCopyAttributeValue(el, "AXLoadingProgress" as CFString, &progressObj)
                 let progress = (progressObj as? NSNumber)?.doubleValue
                 return (Self.extractBool(loadedObj), progress)
+            }
+            guard depth < 14 else { continue }
+            var kids: CFTypeRef?
+            if AXUIElementCopyAttributeValue(el, kAXChildrenAttribute as CFString, &kids) == .success,
+               let arr = kids as? [AXUIElement] {
+                for child in arr.prefix(40) { queue.append((child, depth + 1)) }
+            }
+        }
+        return nil
+    }
+
+    /// Where the links of the last snapshot lead, by element id. Asks the app once per link, for at most `budgetMs`, so
+    /// it is only for a name that nothing on screen spells out. Addresses of bank and hidden sites are left out.
+    public func linkAddresses(budgetMs: Int = 150) -> [Int: String] {
+        guard isTrusted(prompt: false) else { return [:] }
+        let links: [(Int, AXUIElement)] = lock.withLock {
+            snapshotCache.values.filter { Self.normalizedRole($0.role) == "link" }
+                .sorted { $0.id < $1.id }
+                .compactMap { node in elementCache[node.id].map { (node.id, $0) } }
+        }
+        let end = ProcessInfo.processInfo.systemUptime + Double(budgetMs) / 1000
+        var out: [Int: String] = [:]
+        for (id, element) in links {
+            guard ProcessInfo.processInfo.systemUptime < end else { break }
+            AXUIElementSetMessagingTimeout(element, 0.05)
+            var value: CFTypeRef?
+            guard AXUIElementCopyAttributeValue(element, kAXURLAttribute as CFString, &value) == .success else { continue }
+            let address = (value as? URL)?.absoluteString ?? (value as? String) ?? ""
+            guard address.lowercased().hasPrefix("http"), address.count < 600, !SensitiveSiteGuard.shared.isHiddenSite(url: address) else { continue }
+            out[id] = address
+        }
+        return out
+    }
+
+    /// The address of the page in the front window of browser `pid`, for `SensitiveSiteGuard`: the window's
+    /// `AXDocument`, else the `AXURL` of its first web area. A Chromium browser whose page tree is not on yet gets it
+    /// turned on (as the next snapshot would) and a short wait for the page to appear. nil when accessibility is
+    /// off or the browser does not say. Reads only the address, never the page.
+    public func focusedPageURL(pid: pid_t) -> String? {
+        guard pid > 0, isTrusted(prompt: false) else { return nil }
+        let appEl = AXUIElementCreateApplication(pid)
+        AXUIElementSetMessagingTimeout(appEl, 0.15)
+        let alreadyEnhanced = lock.withLock { enhancedPIDs.contains(pid) }
+        var waitForTree = false
+        if !alreadyEnhanced, !isEnhancedUIEnabled(on: appEl) {
+            var err = AXUIElementSetAttributeValue(appEl, "AXEnhancedUserInterface" as CFString, kCFBooleanTrue)
+            if err == .attributeUnsupported {
+                err = AXUIElementSetAttributeValue(appEl, "AXManualAccessibility" as CFString, kCFBooleanTrue)
+            }
+            if err == .success {
+                lock.withLock {
+                    if enhancedPIDs.count > 64 { enhancedPIDs.removeAll() }
+                    enhancedPIDs.insert(pid)
+                }
+                waitForTree = true
+            }
+        }
+        // A page tree turned on just now takes a moment to appear.
+        let attempts = waitForTree ? 4 : 1
+        for attempt in 0..<attempts {
+            if attempt > 0 { usleep(60_000) }
+            if let url = pageURL(appEl: appEl) { return url }
+        }
+        return nil
+    }
+
+    private func pageURL(appEl: AXUIElement) -> String? {
+        var winObj: CFTypeRef?
+        guard AXUIElementCopyAttributeValue(appEl, kAXFocusedWindowAttribute as CFString, &winObj) == .success,
+              let window = Self.asAXElement(winObj) else { return nil }
+        AXUIElementSetMessagingTimeout(window, 0.15)
+        func address(_ raw: CFTypeRef?) -> String? {
+            if let url = raw as? URL { return url.absoluteString }
+            if let text = raw as? String, !text.isEmpty { return text }
+            return nil
+        }
+        var docObj: CFTypeRef?
+        if AXUIElementCopyAttributeValue(window, kAXDocumentAttribute as CFString, &docObj) == .success,
+           let doc = address(docObj), doc.lowercased().hasPrefix("http") {
+            return doc
+        }
+        var queue: [(AXUIElement, Int)] = [(window, 0)]
+        var visited = 0
+        while !queue.isEmpty, visited < 400 {
+            let (el, depth) = queue.removeFirst()
+            visited += 1
+            AXUIElementSetMessagingTimeout(el, 0.1)
+            var roleObj: CFTypeRef?
+            AXUIElementCopyAttributeValue(el, kAXRoleAttribute as CFString, &roleObj)
+            if (roleObj as? String) == "AXWebArea" {
+                var urlObj: CFTypeRef?
+                if AXUIElementCopyAttributeValue(el, kAXURLAttribute as CFString, &urlObj) == .success,
+                   let url = address(urlObj) {
+                    return url
+                }
+                // The browser exposes the page but not its address: keep looking (a frame may be first).
+                continue
             }
             guard depth < 14 else { continue }
             var kids: CFTypeRef?
@@ -1562,6 +1782,125 @@ public final class AccessibilityEngine: @unchecked Sendable {
         return String(PrivacyRedactor.redactText(trimmed).prefix(2500))
     }
 
+    // MARK: - Pillar 5.5: AX-Native Structural Text Editing (`AXValue` + `AXSelectedTextRange`)
+
+    public enum AXTextEditOutcome: Equatable, Sendable {
+        case applied(String)
+        case notTextInput
+        case targetNotFound
+        case fallbackNeeded
+    }
+
+    /// Executes a parsed structural voice text edit (`change X to Y`, `delete last word`, `select X`,
+    /// `insert X before/after Y`, `capitalize X`, `new line`, `new paragraph`) directly via macOS
+    /// Accessibility (`kAXValueAttribute` + `kAXSelectedTextRangeAttribute`) in <20 ms with zero LLM cost.
+    /// Returns `.fallbackNeeded` if the focused editor does not expose readable/writable AX text attributes
+    /// (e.g. some Electron / Chromium `contenteditable` fields) so the caller can run keyboard/clipboard fallback.
+    public func applyStructuralTextEdit(
+        _ command: TextEditCommand,
+        excludedAppNames: Set<String> = [],
+        privacyShieldEnabled: Bool = true
+    ) -> AXTextEditOutcome {
+        guard isTrusted(prompt: false), !IsSecureEventInputEnabled() else { return .notTextInput }
+        guard let front = NSWorkspace.shared.frontmostApplication else { return .notTextInput }
+        let appName = front.localizedName ?? ""
+        let bundleID = front.bundleIdentifier ?? ""
+        if PrivacyAppPolicy.isSystemSecurityOrSelf(bundleID: bundleID) { return .notTextInput }
+        if privacyShieldEnabled && PrivacyAppPolicy.isPrivacyBlocked(appName: appName, bundleID: bundleID, userExcludedApps: excludedAppNames) {
+            return .notTextInput
+        }
+
+        let appEl = AXUIElementCreateApplication(front.processIdentifier)
+        AXUIElementSetMessagingTimeout(appEl, 0.18)
+        var focusedObj: CFTypeRef?
+        guard AXUIElementCopyAttributeValue(appEl, kAXFocusedUIElementAttribute as CFString, &focusedObj) == .success,
+              let focusedEl = Self.asAXElement(focusedObj) else {
+            return .notTextInput
+        }
+        AXUIElementSetMessagingTimeout(focusedEl, 0.18)
+
+        let attrs = multiAttrs(focusedEl, AXStaticAttrs.shared.selectedTextAttrs, count: AXStaticAttrs.shared.selectedTextCount)
+        let role = attrs[0] as? String ?? ""
+        let subrole = attrs[1] as? String ?? ""
+        if role == "AXSecureTextField" || subrole == "AXSecureTextField" {
+            return .notTextInput
+        }
+        let titleLower = (Self.firstNonEmptyStrings(attrs[2], attrs[3], nil, nil) ?? "").lowercased()
+        if Self.sensitiveFieldHints.contains(where: { titleLower.contains($0) }) {
+            return .notTextInput
+        }
+
+        let isDirectTextRole = (role == "AXTextField" || role == "AXTextArea" || role == "AXComboBox" || role == "AXSearchField")
+        if !isDirectTextRole {
+            // Check editable web/Electron element via kAXEditableAttribute or writable kAXValueAttribute
+            var editableRef: CFTypeRef?
+            let isEditable = (AXUIElementCopyAttributeValue(focusedEl, "AXEditable" as CFString, &editableRef) == .success)
+                && ((editableRef as? Bool) == true)
+            if !isEditable && !isFocusedElementTextInput() {
+                return .notTextInput
+            }
+        }
+
+        // Read current buffer value & UTF-16 selection range
+        var valueObj: CFTypeRef?
+        guard AXUIElementCopyAttributeValue(focusedEl, kAXValueAttribute as CFString, &valueObj) == .success,
+              let currentText = valueObj as? String else {
+            return .fallbackNeeded
+        }
+
+        var selRange: NSRange? = nil
+        var rangeObj: CFTypeRef?
+        if AXUIElementCopyAttributeValue(focusedEl, kAXSelectedTextRangeAttribute as CFString, &rangeObj) == .success,
+           let rangeVal = rangeObj,
+           CFGetTypeID(rangeVal) == AXValueGetTypeID() {
+            var cfRange = CFRange(location: 0, length: 0)
+            if AXValueGetValue(rangeVal as! AXValue, .cfRange, &cfRange), cfRange.location >= 0, cfRange.length >= 0 {
+                selRange = NSRange(location: cfRange.location, length: cfRange.length)
+            }
+        }
+
+        guard let editResult = TextEditingGrammar.apply(command, to: currentText, selectionUTF16: selRange) else {
+            // If buffer is empty on an opaque web editor where AXValue returns "", signal fallback instead of not-found!
+            if currentText.isEmpty && !isDirectTextRole {
+                return .fallbackNeeded
+            }
+            return .targetNotFound
+        }
+
+        if editResult.didModifyText {
+            var valueSettable: DarwinBoolean = false
+            let settableErr = AXUIElementIsAttributeSettable(focusedEl, kAXValueAttribute as CFString, &valueSettable)
+            guard settableErr == .success && valueSettable.boolValue else {
+                return .fallbackNeeded
+            }
+            InputClock.noteInput()
+            let setErr = AXUIElementSetAttributeValue(focusedEl, kAXValueAttribute as CFString, editResult.updatedText as CFTypeRef)
+            guard setErr == .success else {
+                return .fallbackNeeded
+            }
+            // Verify write stuck (some Electron fields report .success while ignoring kAXValueAttribute writes)
+            var verifyRef: CFTypeRef?
+            if AXUIElementCopyAttributeValue(focusedEl, kAXValueAttribute as CFString, &verifyRef) == .success,
+               let verified = verifyRef as? String,
+               verified != editResult.updatedText {
+                return .fallbackNeeded
+            }
+        }
+
+        // Update caret / selection range via kAXSelectedTextRangeAttribute
+        var newCF = CFRange(location: editResult.newSelectionUTF16.location, length: editResult.newSelectionUTF16.length)
+        if let axRange = AXValueCreate(.cfRange, &newCF) {
+            let selErr = AXUIElementSetAttributeValue(focusedEl, kAXSelectedTextRangeAttribute as CFString, axRange)
+            if !editResult.didModifyText && selErr != .success {
+                return .fallbackNeeded
+            }
+        } else if !editResult.didModifyText {
+            return .fallbackNeeded
+        }
+
+        return .applied(editResult.summary)
+    }
+
     // MARK: - C7: Native macOS Menu Bar Walker & Direct Invoker (`ax_menu`)
 
     private func loadMenuItemsLockedOrFresh(for pid: pid_t) -> [CachedMenuItem] {
@@ -1677,6 +2016,7 @@ public final class AccessibilityEngine: @unchecked Sendable {
             return (false, "Menu item '\(q)' not found in \(appName)", nil)
         }
 
+        InputClock.noteInput()
         let err = AXUIElementPerformAction(target.element, kAXPressAction as CFString)
         if err == .success {
             return (true, "Menu '\(target.fullPath)' invoked", target.fullPath)
@@ -1731,6 +2071,42 @@ public final class AccessibilityEngine: @unchecked Sendable {
             return true
         }
         return Self.asAXElement(attrs[2]) != nil
+    }
+
+    /// The text in the focused text input, for the local check after a send: still there means it was not sent,
+    /// empty means it went. `isSearchField` is true for search boxes, which keep their query after a search.
+    /// Nil when focus is not on a text input, the input is a password field, or the app is protected. The value
+    /// is only compared locally and never logged or sent anywhere.
+    public func focusedTextInputState(
+        privacyShieldEnabled: Bool = true,
+        excludedAppNames: Set<String> = []
+    ) -> (value: String, isSearchField: Bool)? {
+        guard isTrusted(prompt: false) else { return nil }
+        guard let front = NSWorkspace.shared.frontmostApplication else { return nil }
+        let appEl = AXUIElementCreateApplication(front.processIdentifier)
+        AXUIElementSetMessagingTimeout(appEl, 0.10)
+        var focusedObj: CFTypeRef?
+        guard AXUIElementCopyAttributeValue(appEl, kAXFocusedUIElementAttribute as CFString, &focusedObj) == .success,
+              let focusedEl = Self.asAXElement(focusedObj) else {
+            return nil
+        }
+        if blockedAppReason(for: focusedEl, privacyShieldEnabled: privacyShieldEnabled, excludedAppNames: excludedAppNames) != nil {
+            return nil
+        }
+        AXUIElementSetMessagingTimeout(focusedEl, 0.10)
+        let attrs = multiAttrs(focusedEl, AXStaticAttrs.shared.focusedInputAttrs, count: AXStaticAttrs.shared.focusedInputCount)
+        let role = attrs[0] as? String ?? ""
+        let subrole = attrs[1] as? String ?? ""
+        guard role != "AXSecureTextField" else { return nil }
+        let textRoles: Set<String> = ["AXTextField", "AXTextArea", "AXSearchField", "AXComboBox"]
+        guard textRoles.contains(role) || subrole == "AXSearchField" || subrole == "AXContentEditable" else { return nil }
+        var valueObj: CFTypeRef?
+        guard AXUIElementCopyAttributeValue(focusedEl, kAXValueAttribute as CFString, &valueObj) == .success,
+              let value = valueObj as? String else {
+            return nil
+        }
+        let isSearch = role == "AXSearchField" || subrole == "AXSearchField" || role == "AXComboBox"
+        return (value, isSearch)
     }
 
     /// Role and name of the element that holds keyboard focus (for example `TextField "Message"`), so a result
@@ -1826,6 +2202,7 @@ public final class AccessibilityEngine: @unchecked Sendable {
                 if let frame = frameAttr(node), (frame.width > 360 || frame.height > 120) {
                     return (false, "Large container (\(Int(frame.width))x\(Int(frame.height))) — use coordinate click")
                 }
+                InputClock.noteInput()
                 if AXUIElementPerformAction(node, kAXPressAction as CFString) == .success {
                     return (true, "Background AXPress at (\(Int(globalPoint.x)),\(Int(globalPoint.y)))")
                 }
@@ -1849,6 +2226,10 @@ public final class AccessibilityEngine: @unchecked Sendable {
         privacyShieldEnabled: Bool = true,
         excludedAppNames: Set<String> = []
     ) -> (ok: Bool, point: CGPoint?, detail: String) {
+        // A web page control listed by Benson's browser extension: pressed through the page.
+        if let pageResult = BrowserPageAgent.shared.press(id: id, backgroundOnly: backgroundOnly) {
+            return pageResult
+        }
         lock.lock()
         let el = elementCache[id]
         let snap = snapshotCache[id]
@@ -1858,6 +2239,7 @@ public final class AccessibilityEngine: @unchecked Sendable {
         if let reason = blockedAppReason(for: el, privacyShieldEnabled: privacyShieldEnabled, excludedAppNames: excludedAppNames) {
             return (false, nil, reason)
         }
+        InputClock.noteInput()
         let err = AXUIElementPerformAction(el, kAXPressAction as CFString)
         if err == .success {
             return (true, snap?.center, "AXPress #\(id)")
@@ -1886,6 +2268,10 @@ public final class AccessibilityEngine: @unchecked Sendable {
         privacyShieldEnabled: Bool = true,
         excludedAppNames: Set<String> = []
     ) -> (ok: Bool, point: CGPoint?, detail: String) {
+        // A web page field listed by Benson's browser extension: filled through the page.
+        if let pageResult = BrowserPageAgent.shared.setValue(id: id, value: value, backgroundOnly: backgroundOnly) {
+            return pageResult
+        }
         lock.lock()
         let el = elementCache[id]
         let snap = snapshotCache[id]
@@ -1902,6 +2288,7 @@ public final class AccessibilityEngine: @unchecked Sendable {
             if !backgroundOnly {
                 AXUIElementSetAttributeValue(el, kAXFocusedAttribute as CFString, kCFBooleanTrue)
             }
+            InputClock.noteInput()
             let err = AXUIElementSetAttributeValue(el, kAXValueAttribute as CFString, value as CFTypeRef)
             if err == .success {
                 var readBackRef: CFTypeRef?
@@ -1927,8 +2314,19 @@ public final class AccessibilityEngine: @unchecked Sendable {
             } else {
                 InputInjector.shared.click(at: pt)
             }
-            // Allow ~50 ms for focus to settle before selecting all so `Cmd+A` hits the newly focused field.
-            usleep(50_000)
+            // Guard Cmd+A: poll `isFocusedElementTextInput()` up to ~120 ms so Benson NEVER selects/deletes an
+            // entire page or document if the fallback click missed the field.
+            var focusedTextInput = false
+            for _ in 0..<6 {
+                usleep(20_000)
+                if isFocusedElementTextInput() {
+                    focusedTextInput = true
+                    break
+                }
+            }
+            guard focusedTextInput else {
+                return (false, pt, "Refused Cmd+A after clicking #\(id): focus did not land on a text input")
+            }
             if !isSecureField(el, snap: snap) {
                 InputInjector.shared.pressHotkey(["cmd", "a"])
                 usleep(20_000)
@@ -1938,6 +2336,7 @@ public final class AccessibilityEngine: @unchecked Sendable {
         }
         if preferClickAndType {
             // Last-resort direct AXSetValue when no bounding box was available for click-and-type.
+            InputClock.noteInput()
             let err = AXUIElementSetAttributeValue(el, kAXValueAttribute as CFString, value as CFTypeRef)
             if err == .success {
                 var readBackRef: CFTypeRef?
@@ -2285,6 +2684,17 @@ public final class AccessibilityEngine: @unchecked Sendable {
         isBoolAttrTrue(on: appEl, attr: "AXEnhancedUserInterface")
     }
 
+    private static func looksLikeChromiumBrowser(bundleID: String, appName: String) -> Bool {
+        let bid = bundleID.lowercased()
+        let name = appName.lowercased()
+        let chromiumIDs = [
+            "com.google.chrome", "com.brave.browser", "company.thebrowser.browser",
+            "com.microsoft.edgemac", "com.vivaldi.vivaldi", "com.operasoftware.opera"
+        ]
+        if chromiumIDs.contains(where: { bid.hasPrefix($0) }) { return true }
+        return ["google chrome", "brave browser", "arc", "microsoft edge", "vivaldi", "opera"].contains(name)
+    }
+
     private static func looksLikeElectronApp(bundleID: String, bundleURL: URL?) -> Bool {
         if bundleID.lowercased().contains("electron") { return true }
         if let bundleURL {
@@ -2305,82 +2715,6 @@ public final class AccessibilityEngine: @unchecked Sendable {
             }
         }
         return nil
-    }
-
-    public enum WindowTileLayout: Sendable {
-        case leftHalf
-        case rightHalf
-        case maximize
-    }
-
-    /// Instant (~2 ms) native AX window tiling/maximize onto `visibleBoundsTopLeft` (top-left display coordinates).
-    @discardableResult
-    public func arrangeFrontmostWindow(
-        _ layout: WindowTileLayout,
-        visibleBoundsTopLeft: CGRect,
-        excludedAppNames: Set<String> = [],
-        privacyShieldEnabled: Bool = true
-    ) -> Bool {
-        guard let front = NSWorkspace.shared.frontmostApplication else { return false }
-        let name = front.localizedName ?? ""
-        let bid = front.bundleIdentifier ?? ""
-        if PrivacyAppPolicy.isSystemSecurityOrSelf(bundleID: bid) { return false }
-        if privacyShieldEnabled && PrivacyAppPolicy.isPrivacyBlocked(appName: name, bundleID: bid, userExcludedApps: excludedAppNames) {
-            return false
-        }
-
-        let appEl = AXUIElementCreateApplication(front.processIdentifier)
-        AXUIElementSetMessagingTimeout(appEl, 0.25)
-        var winRef: CFTypeRef?
-        guard AXUIElementCopyAttributeValue(appEl, kAXFocusedWindowAttribute as CFString, &winRef) == .success,
-              let winRef else {
-            return false
-        }
-        let win = winRef as! AXUIElement
-        AXUIElementSetMessagingTimeout(win, 0.25)
-
-        let target: CGRect
-        switch layout {
-        case .leftHalf:
-            target = CGRect(
-                x: visibleBoundsTopLeft.minX,
-                y: visibleBoundsTopLeft.minY,
-                width: floor(visibleBoundsTopLeft.width / 2.0),
-                height: visibleBoundsTopLeft.height
-            )
-        case .rightHalf:
-            let halfW = floor(visibleBoundsTopLeft.width / 2.0)
-            target = CGRect(
-                x: visibleBoundsTopLeft.minX + halfW,
-                y: visibleBoundsTopLeft.minY,
-                width: visibleBoundsTopLeft.width - halfW,
-                height: visibleBoundsTopLeft.height
-            )
-        case .maximize:
-            target = visibleBoundsTopLeft
-        }
-
-        var origin = target.origin
-        var size = target.size
-        guard let posVal = AXValueCreate(.cgPoint, &origin),
-              let sizeVal = AXValueCreate(.cgSize, &size) else {
-            return false
-        }
-        // Temporarily suppress AXEnhancedUserInterface only when already enabled so Chromium/Electron/VoiceOver
-        // apps don't animate or fight AXPosition/AXSize mutations, then restore immediately.
-        let wasEnhanced = isEnhancedUIEnabled(on: appEl)
-        if wasEnhanced {
-            _ = AXUIElementSetAttributeValue(appEl, "AXEnhancedUserInterface" as CFString, kCFBooleanFalse)
-        }
-        defer {
-            if wasEnhanced {
-                _ = AXUIElementSetAttributeValue(appEl, "AXEnhancedUserInterface" as CFString, kCFBooleanTrue)
-            }
-        }
-        let r1 = AXUIElementSetAttributeValue(win, kAXPositionAttribute as CFString, posVal)
-        let r2 = AXUIElementSetAttributeValue(win, kAXSizeAttribute as CFString, sizeVal)
-        _ = AXUIElementSetAttributeValue(win, kAXPositionAttribute as CFString, posVal)
-        return r1 == .success || r2 == .success
     }
 
     /// Expands the frontmost app's window to fill the visible screen (menu bar to Dock, NOT native macOS Full Screen)
@@ -2416,19 +2750,15 @@ public final class AccessibilityEngine: @unchecked Sendable {
             return false
         }
 
-        // Skip if window already fills >= 85% of the visible screen in both dimensions
-        if let cur = frameAttr(win),
-           cur.width >= visibleBoundsTopLeft.width * 0.85,
-           cur.height >= visibleBoundsTopLeft.height * 0.85 {
-            return false
+        if let cur = frameAttr(win) {
+            // Skip if window already fills >= 85% of the visible screen in both dimensions
+            if cur.width >= visibleBoundsTopLeft.width * 0.85, cur.height >= visibleBoundsTopLeft.height * 0.85 { return false }
+            // Or fills one half: it was put there.
+            for side in [WindowArranger.Layout.left, .right] where WindowArranger.fits(cur, side.frame(in: visibleBoundsTopLeft)) { return false }
         }
 
-        return arrangeFrontmostWindow(
-            .maximize,
-            visibleBoundsTopLeft: visibleBoundsTopLeft,
-            excludedAppNames: excludedAppNames,
-            privacyShieldEnabled: privacyShieldEnabled
-        )
+        LiveWindow.set(visibleBoundsTopLeft, window: win, app: appEl)
+        return true
     }
 
     /// Returns the global top-left frame of the focused UI element (or an enclosing compact dialog/sheet)

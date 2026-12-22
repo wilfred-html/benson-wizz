@@ -11,19 +11,11 @@ public extension AppState {
             UserDefaults.standard.set(newValue, forKey: LocalClickLayer.defaultsKey)
         }
     }
-
-    /// Experiment: the local model is asked first for every click. Default OFF; needs the model switched on.
-    var localClickHandlesAllClicks: Bool {
-        get { UserDefaults.standard.bool(forKey: LocalClickLayer.allClicksDefaultsKey) }
-        set {
-            objectWillChange.send()
-            UserDefaults.standard.set(newValue, forKey: LocalClickLayer.allClicksDefaultsKey)
-        }
-    }
 }
 
-/// The experimental local click model on the Local Models page, plus its search entries and its line on
-/// the About page.
+/// The experimental local click model under Show advanced on the Local Models page, plus its search entry and
+/// its line on the About page. The "all clicks" comparison is a developer experiment with no switch
+/// (`defaults write com.kenveroworks.benson jarvis.localClickAllClicks -bool YES`).
 enum LocalClickModelSlot {
     static let isAvailable = true
 
@@ -31,16 +23,11 @@ enum LocalClickModelSlot {
         id: "local.clickModel",
         title: "Local click model",
         page: .localModels,
-        keywords: ["swooplet", "click", "experimental", "on-device", "offline", "llama", "find buttons"]
-    )
-    static let allClicks = SettingsSearchEntry(
-        id: "local.clickModelAllClicks",
-        title: "Local model handles all clicks",
-        page: .localModels,
-        keywords: ["swooplet", "experiment", "every click", "compare", "click log"]
+        keywords: ["swooplet", "click", "experimental", "on-device", "offline", "llama", "find buttons"],
+        isAdvanced: true
     )
 
-    static let searchEntries: [SettingsSearchEntry] = [model, allClicks]
+    static let searchEntries: [SettingsSearchEntry] = [model]
 
     /// The credit line, shown with the model on Local Models.
     static let creditLine: String? = LocalClickModelInfo.credit
@@ -62,7 +49,7 @@ enum LocalClickModelSlot {
     ]
 }
 
-/// Switch, download, delete, click log and the "all clicks" experiment for the local click model.
+/// Switch, download, delete and click log for the local click model.
 struct LocalClickModelSection: View {
     @ObservedObject var appState: AppState
     @ObservedObject private var store = LocalClickModelStore.shared
@@ -97,17 +84,6 @@ struct LocalClickModelSection: View {
         if runtimeIncluded && (appState.useLocalClickModel || store.isInstalled || store.isWorking) {
             statusRows
         }
-
-        SettingsToggle(
-            title: "Local model handles all clicks",
-            detail: "Experiment: asks the local model first for every click, even when Benson already knows the button, and logs how its choice compares. Safety checks still apply.",
-            isOn: Binding(
-                get: { appState.localClickHandlesAllClicks },
-                set: { appState.localClickHandlesAllClicks = $0 }
-            ),
-            entry: LocalClickModelSlot.allClicks
-        )
-        .disabled(!(appState.useLocalClickModel && store.isInstalled))
 
         SettingsNote(text: LocalClickModelInfo.credit)
     }
@@ -151,7 +127,6 @@ struct LocalClickModelSection: View {
                     .help("Each click: which path found it, how long it took and the local model's confidence")
                     Button("Delete…", role: .destructive) {
                         appState.useLocalClickModel = false
-                        appState.localClickHandlesAllClicks = false
                         store.delete()
                     }
                     .accessibilityLabel("Delete the local click model")

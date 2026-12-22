@@ -99,7 +99,7 @@ enum RestingTypeBarLayout {
     static let cornerRadius: CGFloat = 12
     /// Mirrors `StatusPillController`: panel width, and the tallest panel it shows (the confirm card).
     static let pillPanelWidth: CGFloat = 368
-    static let pillTallestPanelHeight: CGFloat = 288
+    static let pillTallestPanelHeight: CGFloat = 448
 
     /// Width of the camera housing, from the unobscured areas either side of it (0 without a notch).
     static func notchWidth(screenWidth: CGFloat, notchTop: CGFloat, leftAreaWidth: CGFloat?, rightAreaWidth: CGFloat?) -> CGFloat {

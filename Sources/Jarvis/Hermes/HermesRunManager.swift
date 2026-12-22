@@ -244,9 +244,8 @@ public final class HermesRunManager {
         guard !Task.isCancelled else { return }
         let approved = await SafetyGate.shared.requestVerbalConfirmation(for: SafetyRisk(
             reason: approval.detail.isEmpty ? "Hermes asked for approval" : approval.detail,
-            summary: "Wiz wants to run a command on your server",
-            preview: Self.approvalPreview(approval.command),
-            allowSessionRemember: false,
+            summary: ConfirmCopy.serverCommand,
+            preview: approval.command,
             ignoresGlobalToggle: true
         ))
         let state = AppState.shared
@@ -265,13 +264,6 @@ public final class HermesRunManager {
             runs[key]?.approvalKey = nil
             showFailure(error)
         }
-    }
-
-    /// The whole command when it fits on the confirmation card, otherwise its two ends and how much is missing.
-    nonisolated static func approvalPreview(_ command: String) -> String {
-        let line = command.replacingOccurrences(of: "\n", with: " \u{23CE} ")
-        guard line.count > 340 else { return line }
-        return "\(line.prefix(180)) [\(line.count - 280) characters not shown] \(line.suffix(100))"
     }
 
     // MARK: - Cards

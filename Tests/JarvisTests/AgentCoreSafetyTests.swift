@@ -23,7 +23,7 @@ final class AgentCoreSafetyTests: XCTestCase {
         XCTAssertTrue(risk.summary.contains("WhatsApp"))
         XCTAssertTrue(risk.summary.contains("Sarah Chen"), "the card names where the message is going")
         XCTAssertEqual(risk.preview, "Running 10 minutes late", "and shows the text")
-        XCTAssertFalse(risk.allowSessionRemember)
+        XCTAssertFalse(risk.canAlwaysAllow)
     }
 
     func testCmdReturnInMailAndWebmailCountAsSends() {
@@ -133,7 +133,7 @@ final class AgentCoreSafetyTests: XCTestCase {
         ))
         XCTAssertNil(taintedReturn.autoProceedSeconds)
         XCTAssertTrue(taintedReturn.ignoresGlobalToggle)
-        XCTAssertFalse(taintedReturn.allowSessionRemember)
+        XCTAssertFalse(taintedReturn.canAlwaysAllow)
         XCTAssertTrue(SafetyGate.shouldAsk(for: taintedReturn, confirmationsEnabled: false))
 
         let taintedCmdReturn = try XCTUnwrap(SafetyGate.evaluateRisk(
@@ -154,7 +154,7 @@ final class AgentCoreSafetyTests: XCTestCase {
         ))
         XCTAssertNil(taintedSendClick.autoProceedSeconds)
         XCTAssertTrue(taintedSendClick.ignoresGlobalToggle)
-        XCTAssertFalse(taintedSendClick.allowSessionRemember)
+        XCTAssertFalse(taintedSendClick.canAlwaysAllow)
 
         // Even with confirmSends disabled, web-tainted messaging Return still requires explicit confirmation.
         var sendsOff = typed()
@@ -257,7 +257,7 @@ final class AgentCoreSafetyTests: XCTestCase {
             ), localURL)
             XCTAssertNil(risk.autoProceedSeconds, localURL)
             XCTAssertTrue(risk.ignoresGlobalToggle, localURL)
-            XCTAssertFalse(risk.allowSessionRemember, localURL)
+            XCTAssertFalse(risk.canAlwaysAllow, localURL)
         }
 
         // Unrequested short multi-label subdomains (such as 6-digit DNS exfil) require explicit confirmation.
@@ -267,7 +267,7 @@ final class AgentCoreSafetyTests: XCTestCase {
         ))
         XCTAssertNil(shortSubdomain.autoProceedSeconds)
         XCTAssertTrue(shortSubdomain.ignoresGlobalToggle)
-        XCTAssertFalse(shortSubdomain.allowSessionRemember)
+        XCTAssertFalse(shortSubdomain.canAlwaysAllow)
     }
 
     func testEncodedLookingSubdomainNeedsARealConfirmation() throws {

@@ -45,6 +45,43 @@ public enum TargetResolver {
         "slider": ["slider"]
     ]
 
+    private static let iconSynonyms: [String: Set<String>] = [
+        "settings": ["settings", "preferences", "gear", "cog", "config", "configuration", "options"],
+        "preferences": ["settings", "preferences", "gear", "cog", "options"],
+        "gear": ["settings", "preferences", "gear", "cog", "options"],
+        "close": ["close", "dismiss", "cancel", "x"],
+        "dismiss": ["close", "dismiss", "cancel"],
+        "search": ["search", "find", "lookup", "magnifying glass"],
+        "find": ["search", "find"],
+        "share": ["share", "forward", "export"],
+        "delete": ["delete", "trash", "remove", "bin"],
+        "trash": ["delete", "trash", "remove", "bin"],
+        "remove": ["delete", "trash", "remove"],
+        "add": ["add", "plus", "new", "create"],
+        "plus": ["add", "plus", "new", "create"],
+        "new": ["add", "plus", "new", "create"],
+        "menu": ["menu", "more", "hamburger", "options", "actions"],
+        "more": ["menu", "more", "options", "actions"],
+        "back": ["back", "previous", "return"],
+        "previous": ["back", "previous"],
+        "refresh": ["refresh", "reload"],
+        "reload": ["refresh", "reload"],
+        "edit": ["edit", "pencil", "modify", "rename"],
+        "download": ["download", "save"],
+        "upload": ["upload", "attach"],
+        "attach": ["attach", "upload", "paperclip"],
+        "profile": ["profile", "account", "avatar"],
+        "account": ["account", "profile"],
+        "notifications": ["notifications", "bell", "alerts"],
+        "bell": ["notifications", "bell", "alerts"],
+        "favorite": ["favorite", "favourite", "star", "bookmark"],
+        "star": ["star", "favorite", "favourite"],
+        "mute": ["mute", "silence"],
+        "play": ["play", "resume"],
+        "pause": ["pause", "stop"],
+        "send": ["send", "submit", "post"]
+    ]
+
     public static func normalizedRole(_ role: String) -> String {
         let low = role.lowercased().filter { $0.isLetter }
         return low.hasPrefix("ax") ? String(low.dropFirst(2)) : low
@@ -61,24 +98,102 @@ public enum TargetResolver {
             .trimmingCharacters(in: CharacterSet(charactersIn: " .:…"))
     }
 
-    private static func containsWholeWords(_ needle: String, in haystack: String) -> Bool {
-        guard !needle.isEmpty, let range = haystack.range(of: needle) else { return false }
-        let leftOK = range.lowerBound == haystack.startIndex
-            || !(haystack[haystack.index(before: range.lowerBound)].isLetter || haystack[haystack.index(before: range.lowerBound)].isNumber)
-        let rightOK = range.upperBound == haystack.endIndex
-            || !(haystack[range.upperBound].isLetter || haystack[range.upperBound].isNumber)
-        return leftOK && rightOK
+    private static func words(in normalized: String) -> [String] {
+        normalized.split { !$0.isLetter && !$0.isNumber }.map(String.init)
     }
 
-    /// How well `candidate` (a title or a value) answers `label`: 100 exact, 70 prefix, 55 whole words, 40 substring.
+    private static func containsWholeWords(_ needle: String, in haystack: String) -> Bool {
+        guard !needle.isEmpty else { return false }
+        var searchStart = haystack.startIndex
+        while let range = haystack.range(of: needle, range: searchStart..<haystack.endIndex) {
+            let leftOK = range.lowerBound == haystack.startIndex
+                || !(haystack[haystack.index(before: range.lowerBound)].isLetter || haystack[haystack.index(before: range.lowerBound)].isNumber)
+            let rightOK = range.upperBound == haystack.endIndex
+                || !(haystack[range.upperBound].isLetter || haystack[range.upperBound].isNumber)
+            if leftOK && rightOK { return true }
+            searchStart = haystack.index(after: range.lowerBound)
+        }
+        return false
+    }
+
+    private static func hasWordBoundaryPrefix(_ needle: String, in haystack: String) -> Bool {
+        guard haystack.hasPrefix(needle) else { return false }
+        if haystack.count == needle.count { return true }
+        let nextChar = haystack[haystack.index(haystack.startIndex, offsetBy: needle.count)]
+        return !(nextChar.isLetter || nextChar.isNumber)
+    }
+
+    /// Bounded Levenshtein edit distance (returns `maxDistance + 1` early if exceeded).
+    public static func editDistance(_ a: String, _ b: String, maxDistance: Int = 2) -> Int {
+        let s = Array(a)
+        let t = Array(b)
+        let n = s.count
+        let m = t.count
+        if abs(n - m) > maxDistance { return maxDistance + 1 }
+        if n == 0 { return m }
+        if m == 0 { return n }
+        var prev = Array(0...m)
+        var curr = Array(repeating: 0, count: m + 1)
+        for i in 1...n {
+            curr[0] = i
+            var rowMin = curr[0]
+            for j in 1...m {
+                let cost = s[i - 1] == t[j - 1] ? 0 : 1
+                curr[j] = min(prev[j] + 1, curr[j - 1] + 1, prev[j - 1] + cost)
+                if curr[j] < rowMin { rowMin = curr[j] }
+            }
+            if rowMin > maxDistance { return maxDistance + 1 }
+            swap(&prev, &curr)
+        }
+        return prev[m]
+    }
+
+    private static func matchesIconSynonym(want: String, have: String) -> Bool {
+        guard let syns = iconSynonyms[want] else { return false }
+        for syn in syns {
+            if have == syn || containsWholeWords(syn, in: have) {
+                return true
+            }
+        }
+        return false
+    }
+
+    private static func fuzzyWordMatch(want: String, have: String) -> Bool {
+        // Require >= 4 chars so short labels ("OK", "Go") never fuzzy-collide with unrelated words.
+        guard want.count >= 4 else { return false }
+        let maxDist = want.count >= 7 ? 2 : 1
+        if editDistance(want, have, maxDistance: maxDist) <= maxDist {
+            return true
+        }
+        // Single-word STT typo against multi-word candidate (e.g. "Setings" -> "Account Settings").
+        if !want.contains(" ") {
+            for token in words(in: have) where token.count >= 4 {
+                if editDistance(want, token, maxDistance: maxDist) <= maxDist {
+                    return true
+                }
+            }
+        }
+        return false
+    }
+
+    /// How well `candidate` (a title or a value) answers `label`:
+    /// - 100 exact
+    /// - 70 word-boundary prefix ("Send" -> "Send message", NOT "Go" -> "Google")
+    /// - 60 shared icon synonym ("Settings" -> "Preferences", "Close" -> "Dismiss")
+    /// - 55 whole words ("OK" -> "Click OK", NOT "OK" -> "Bookmark")
+    /// - 45 fuzzy STT typo fallback (labels >= 4 chars within edit distance 1–2)
+    /// - 40 substring (ONLY for labels >= 5 chars so short labels never false-match inside longer words)
+    /// - 35 candidate whole-word contained in verbose label ("Send message" -> "Send")
     public static func textScore(label: String, candidate: String) -> Int {
         let want = normalizedText(label)
         let have = normalizedText(candidate)
         guard !want.isEmpty, !have.isEmpty else { return 0 }
         if want == have { return 100 }
-        if have.hasPrefix(want) { return 70 }
+        if hasWordBoundaryPrefix(want, in: have) { return 70 }
+        if matchesIconSynonym(want: want, have: have) { return 60 }
         if containsWholeWords(want, in: have) { return 55 }
-        if have.contains(want) { return 40 }
+        if want.count >= 5 && have.contains(want) { return 40 }
+        if fuzzyWordMatch(want: want, have: have) { return 45 }
         // The label spells out more than the control shows ("Send message" for a button titled "Send").
         if have.count >= 3 && containsWholeWords(have, in: want) { return 35 }
         return 0
@@ -98,14 +213,16 @@ public enum TargetResolver {
     }
 
     /// Best element for `label`, optionally of a given `role` and closest to whatever matches `near`.
+    /// `anchors` may supply non-interactive headings/static text indexed outside the interactive element cap.
     /// Returns nil when nothing scores at least `minimumScore`.
     public static func bestMatch(
         label: String,
         role: String? = nil,
         near: String? = nil,
-        in elements: [AXNodeSnapshot]
+        in elements: [AXNodeSnapshot],
+        anchors: [AXNodeSnapshot] = []
     ) -> Match? {
-        let scored = rankedMatches(label: label, role: role, near: near, in: elements)
+        let scored = rankedMatches(label: label, role: role, near: near, in: elements, anchors: anchors)
         guard let best = scored.first else { return nil }
         let ties = scored.dropFirst().filter { $0.score == best.score }.count
         return Match(node: best.node, score: best.score, ties: ties)
@@ -116,9 +233,10 @@ public enum TargetResolver {
         label: String,
         role: String? = nil,
         near: String? = nil,
-        in elements: [AXNodeSnapshot]
+        in elements: [AXNodeSnapshot],
+        anchors: [AXNodeSnapshot] = []
     ) -> Set<Int> {
-        let scored = rankedMatches(label: label, role: role, near: near, in: elements)
+        let scored = rankedMatches(label: label, role: role, near: near, in: elements, anchors: anchors)
         guard let best = scored.first else { return [] }
         return Set(scored.filter { $0.score == best.score }.map { $0.node.id })
     }
@@ -128,16 +246,30 @@ public enum TargetResolver {
         label: String,
         role: String? = nil,
         near: String? = nil,
-        in elements: [AXNodeSnapshot]
+        in elements: [AXNodeSnapshot],
+        anchors: [AXNodeSnapshot] = []
     ) -> [(node: AXNodeSnapshot, score: Int)] {
         let wantedRole = (role ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
         let nearText = (near ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
 
-        // Anchor for `near`: the best-matching other element.
+        // Anchor for `near`: check BOTH interactive elements and separately indexed static text / heading anchors.
         var anchor: CGPoint? = nil
         if !nearText.isEmpty {
             var bestAnchorScore = 0
             for el in elements {
+                let s = max(
+                    textScore(label: nearText, candidate: el.title),
+                    max(
+                        textScore(label: nearText, candidate: el.value ?? ""),
+                        textScore(label: nearText, candidate: el.context ?? "")
+                    )
+                )
+                if s > bestAnchorScore {
+                    bestAnchorScore = s
+                    anchor = el.center
+                }
+            }
+            for el in anchors {
                 let s = max(textScore(label: nearText, candidate: el.title), textScore(label: nearText, candidate: el.value ?? ""))
                 if s > bestAnchorScore {
                     bestAnchorScore = s
@@ -161,7 +293,9 @@ public enum TargetResolver {
                 score += 5
             }
             if el.isEnabled == false { score -= 30 }
-            if let anchor {
+            if !nearText.isEmpty, let ctx = el.context, textScore(label: nearText, candidate: ctx) >= minimumScore {
+                score += 35
+            } else if let anchor {
                 let d = distance(from: anchor, to: el)
                 score += max(0, 30 - Int(d / 20))
             }

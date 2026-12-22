@@ -239,7 +239,7 @@ final class Tier3Tests: XCTestCase {
         XCTAssertTrue(InputInjector.shouldTriggerHumanMouseOverride(sinceSynthetic: 0.15, distance: 120))
 
         XCTAssertEqual(InputInjector.hoverPreservingCursorDelayUs, 140_000)
-        XCTAssertEqual(InputInjector.clipboardRestoreDelayUs, 180_000)
+        XCTAssertEqual(InputInjector.clipboardRestoreDelayUs, 450_000)
 
         if let interval = InputInjector.shared.eventSourceSuppressionInterval {
             XCTAssertEqual(interval, 0.0, accuracy: 0.0001)
@@ -274,15 +274,15 @@ final class Tier3Tests: XCTestCase {
     // MARK: - STT Accuracy Hardening, Robust AGC & Custom Vocabulary
 
     func testSTTAccuracyHardeningAndVocabHelpers() {
-        // 1. Single loud keyboard click inside quiet speech must NOT starve AGC gain, and spike stays soft-clipped <= 1.0.
+        // 1. Parakeet gets the samples as recorded (no gain control; the speech tests), only clipped to range.
         var spikedVoice = [Int16](repeating: 400, count: 4_000)
         spikedVoice[1_234] = 30_000
-        let boostedFloat = ParakeetLocalSTT.pcm16ToFloat(spikedVoice, minSampleCount: 4_000, trailingSilenceSamples: 0)
-        XCTAssertGreaterThan(boostedFloat[10], 0.08)
-        XCTAssertLessThanOrEqual(abs(boostedFloat[1_234]), 1.0)
-        XCTAssertGreaterThan(boostedFloat[1_234], 0.85)
+        let asRecorded = ParakeetLocalSTT.pcm16ToFloat(spikedVoice, minSampleCount: 4_000, trailingSilenceSamples: 0)
+        XCTAssertEqual(asRecorded[10], Float(400) / 32_768, accuracy: 1e-6)
+        XCTAssertEqual(asRecorded[1_234], Float(30_000) / 32_768, accuracy: 1e-6)
+        XCTAssertLessThanOrEqual(abs(asRecorded[1_234]), 1.0)
 
-        let boostedCloud = CloudSTTClient.normalizePCM16kForSTT(spikedVoice)
+        let boostedCloud = TranscriptHelpers.normalizePCM16kForSTT(spikedVoice)
         XCTAssertGreaterThan(boostedCloud[10], 2_500)
         XCTAssertGreaterThan(boostedCloud[1_234], 27_000)
 
@@ -319,24 +319,8 @@ final class Tier3Tests: XCTestCase {
         )
         XCTAssertEqual(terms.count, strings.count)
 
-        // 4. Cloud STT context prompt includes wake word, active app, and stays compact.
-        let prompt = CloudSTTClient.buildContextPrompt(
-            wakeWord: "benson",
-            memorySnippet: "- Colleague name is Hormozi",
-            frontmostApp: "Brave Browser"
-        )
-        XCTAssertTrue(prompt.contains("benson"))
-        XCTAssertTrue(prompt.contains("Brave Browser"))
-        XCTAssertTrue(prompt.contains("Hormozi"))
-        XCTAssertLessThanOrEqual(prompt.count, 460)
-
-        // 5. Groq mode & trigger helper metadata.
-        XCTAssertEqual(STTProviderMode.groq.modelID, "whisper-large-v3-turbo")
-        XCTAssertEqual(STTProviderMode.groq.endpointURL?.host, "api.groq.com")
-        XCTAssertTrue(STTProviderMode.groq.isCloud)
-        XCTAssertTrue(STTProviderMode.openAI.isCloud)
-        XCTAssertFalse(STTProviderMode.parakeet.isCloud)
-        XCTAssertTrue(STTProviderMode.groq.usesEarlybirdTriggerWhenAvailable)
+        // 4. Trigger helper metadata (the cloud engines are gone).
+        XCTAssertTrue(STTProviderMode.earlybird.usesEarlybirdTriggerWhenAvailable)
         XCTAssertTrue(STTProviderMode.parakeet.usesEarlybirdTriggerWhenAvailable)
         XCTAssertFalse(STTProviderMode.appleLocal.usesEarlybirdTriggerWhenAvailable)
 
@@ -345,7 +329,7 @@ final class Tier3Tests: XCTestCase {
         XCTAssertTrue(WakeAndSTTManager.phoneticWakeNearMisses(for: "benson").contains("penson"))
         XCTAssertTrue(WakeAndSTTManager.phoneticWakeNearMisses(for: "benson").contains("vincent"))
 
-        // 7. Trivial command skip requires >= 0.98 confidence so mumbled mishearings still refine.
+        // 7. No skip at all: even a near-certain trivial command is heard again by the voice pack.
         let highTrivial = EarlybirdUpdate(
             time: 0.6,
             text: "close tab",
@@ -358,7 +342,7 @@ final class Tier3Tests: XCTestCase {
             words: [EarlybirdWord(text: "close", confidence: 0.85), EarlybirdWord(text: "tab", confidence: 0.40)],
             guess: []
         )
-        XCTAssertFalse(EarlybirdLocalSTT.shouldRefineWithParakeet(
+        XCTAssertTrue(EarlybirdLocalSTT.shouldRefineWithParakeet(
             update: highTrivial,
             commandText: "close tab",
             wakeWord: "benson",

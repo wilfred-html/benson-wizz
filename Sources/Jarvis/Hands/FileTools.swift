@@ -91,6 +91,112 @@ public enum FileTools {
         return nil
     }
 
+    /// Protected system and configuration roots where deterministic file write/move/mkdir ops are refused.
+    private static let blockedWritePrefixes: [String] = [
+        "/system/", "/library/", "/usr/", "/bin/", "/sbin/", "/etc/", "/private/etc/",
+        "/private/var/", "/applications/"
+    ]
+
+    /// Why a path may not be mutated (created/moved), or nil when safe.
+    public static func writeBlockReason(forResolvedPath path: String, homeDirectory: String = NSHomeDirectory()) -> String? {
+        if let readReason = readBlockReason(forResolvedPath: path) {
+            return readReason
+        }
+        let low = path.lowercased()
+        let lowSlash = low.hasSuffix("/") ? low : (low + "/")
+        if blockedWritePrefixes.contains(where: { lowSlash.hasPrefix($0) }) {
+            return "Blocked: modifying system or application directories is not allowed."
+        }
+        let homeLib = (homeDirectory.lowercased().hasSuffix("/") ? homeDirectory.lowercased() : homeDirectory.lowercased() + "/") + "library/"
+        if lowSlash.hasPrefix(homeLib) {
+            return "Blocked: modifying ~/Library is not allowed."
+        }
+        if low == "/" || low == homeDirectory.lowercased() {
+            return "Blocked: cannot target root or home directory itself."
+        }
+        return nil
+    }
+
+    // MARK: - Safe Finder Operations (SafetyGate-checked before invocation)
+
+    /// Reveals an existing file or folder in Finder without launching or mutating it.
+    @MainActor
+    public static func revealInFinder(atPath rawPath: String) -> ReadOutcome {
+        guard let path = normalizedPath(rawPath) else {
+            return ReadOutcome(ok: false, text: "Give an absolute path (or one starting with ~).")
+        }
+        if let reason = readBlockReason(forResolvedPath: path) {
+            return ReadOutcome(ok: false, text: reason)
+        }
+        guard FileManager.default.fileExists(atPath: path) else {
+            return ReadOutcome(ok: false, text: "No file or folder at \(path).")
+        }
+        let url = URL(fileURLWithPath: path)
+        NSWorkspace.shared.activateFileViewerSelecting([url])
+        return ReadOutcome(ok: true, text: "Revealed \(path) in Finder.")
+    }
+
+    /// Creates a new folder at `rawPath` (creating missing intermediate folders inside safe user space).
+    public static func createFolder(atPath rawPath: String, homeDirectory: String = NSHomeDirectory()) -> ReadOutcome {
+        guard let path = normalizedPath(rawPath) else {
+            return ReadOutcome(ok: false, text: "Give an absolute path (or one starting with ~).")
+        }
+        if let reason = writeBlockReason(forResolvedPath: path, homeDirectory: homeDirectory) {
+            return ReadOutcome(ok: false, text: reason)
+        }
+        var isDir: ObjCBool = false
+        if FileManager.default.fileExists(atPath: path, isDirectory: &isDir) {
+            return isDir.boolValue
+                ? ReadOutcome(ok: true, text: "Folder already exists at \(path).")
+                : ReadOutcome(ok: false, text: "A file already exists at \(path).")
+        }
+        do {
+            try FileManager.default.createDirectory(atPath: path, withIntermediateDirectories: true)
+            return ReadOutcome(ok: true, text: "Created folder \(path).")
+        } catch {
+            return ReadOutcome(ok: false, text: "Could not create folder: \(error.localizedDescription)")
+        }
+    }
+
+    /// Safely moves or renames a file/folder inside user space, refusing system/credential paths and refusing overwrites.
+    public static func moveFile(
+        from rawSource: String,
+        to rawDestination: String,
+        homeDirectory: String = NSHomeDirectory()
+    ) -> ReadOutcome {
+        guard let src = normalizedPath(rawSource), let dstRaw = normalizedPath(rawDestination) else {
+            return ReadOutcome(ok: false, text: "Give absolute paths (or paths starting with ~) for source and destination.")
+        }
+        if let reason = writeBlockReason(forResolvedPath: src, homeDirectory: homeDirectory) {
+            return ReadOutcome(ok: false, text: reason)
+        }
+        if let reason = writeBlockReason(forResolvedPath: dstRaw, homeDirectory: homeDirectory) {
+            return ReadOutcome(ok: false, text: reason)
+        }
+        guard FileManager.default.fileExists(atPath: src) else {
+            return ReadOutcome(ok: false, text: "Source does not exist: \(src)")
+        }
+        var dstIsDir: ObjCBool = false
+        var finalDst = dstRaw
+        if FileManager.default.fileExists(atPath: dstRaw, isDirectory: &dstIsDir) {
+            if dstIsDir.boolValue {
+                let name = (src as NSString).lastPathComponent
+                finalDst = (dstRaw as NSString).appendingPathComponent(name)
+            } else {
+                return ReadOutcome(ok: false, text: "Refused overwrite: destination already exists at \(dstRaw).")
+            }
+        }
+        if FileManager.default.fileExists(atPath: finalDst) {
+            return ReadOutcome(ok: false, text: "Refused overwrite: destination already exists at \(finalDst).")
+        }
+        do {
+            try FileManager.default.moveItem(atPath: src, toPath: finalDst)
+            return ReadOutcome(ok: true, text: "Moved \(src) -> \(finalDst).")
+        } catch {
+            return ReadOutcome(ok: false, text: "Could not move file: \(error.localizedDescription)")
+        }
+    }
+
     // MARK: - Reading
 
     private static let plainTextExtensions: Set<String> = [

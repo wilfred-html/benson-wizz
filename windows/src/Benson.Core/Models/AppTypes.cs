@@ -22,7 +22,6 @@ public sealed record PendingConfirmation(
     string Reason,
     string CommandPreview,
     RectD? TargetRect = null,
-    bool AllowSessionRemember = true,
     double? AutoProceedSeconds = null);
 
 public sealed record PermissionStatus(
@@ -104,6 +103,10 @@ public static class RollingUsageLedger
         return next;
     }
 
+    /// <summary>Estimated spend recorded for one day, or 0.</summary>
+    public static double SpendOnDay(string dayKey, IEnumerable<DailyUsageBucket> buckets) =>
+        buckets.FirstOrDefault(b => b.DayKey == dayKey)?.Stats.TotalEstimatedUsd ?? 0;
+
     public static TokenUsageStats Aggregate(IEnumerable<DailyUsageBucket> buckets, DateTimeOffset? now = null, int maxDays = 30)
     {
         int inp = 0, cached = 0, outp = 0;
@@ -125,12 +128,10 @@ public sealed record SafetyRisk(
     string Preview,
     bool HardBlocked = false,
     RectD? TargetRect = null,
-    bool AllowSessionRemember = true,
     string? FullPayload = null,
     double? AutoProceedSeconds = null,
     bool IgnoresGlobalToggle = false)
 {
-    public bool AllowSessionRemember { get; init; } = !HardBlocked && AllowSessionRemember;
     public double? AutoProceedSeconds { get; init; } = HardBlocked ? null : AutoProceedSeconds;
     public SafetyRisk WithTargetRect(RectD? rect) => this with { TargetRect = rect ?? TargetRect };
 }
