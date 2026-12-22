@@ -1,0 +1,9 @@
+name: wiz-context
+version: "1.0.0"
+description: Keeps Hermes up to date with everything you do with it, whether in Telegram, from Benson on your Mac, or on the Mac itself.
+provides_hooks:
+  - pre_llm_call
+  - post_llm_call
+  - on_session_end
+  - post_compaction
+  - on_session_delete
