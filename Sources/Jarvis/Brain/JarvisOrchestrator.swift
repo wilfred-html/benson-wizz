@@ -5010,7 +5010,8 @@ public final class JarvisOrchestrator {
         let low = cleanedRaw.isEmpty ? rawLow : cleanedRaw.lowercased()
 
         // "Ask Wiz to ..." goes to the user's Hermes server and is followed in the background.
-        if !untrustedOrigin, let wizCommand = HermesVoiceCommand.parse(strippedRaw) {
+        let withoutWakeWord = WakeAndSTTManager.stripLeadingWakeWord(in: strippedRaw, wakeWord: AppState.shared.wakeWord) ?? strippedRaw
+        if !untrustedOrigin, let wizCommand = HermesVoiceCommand.parse(withoutWakeWord) {
             HermesRunManager.shared.handle(wizCommand)
             return ("", nil)
         }

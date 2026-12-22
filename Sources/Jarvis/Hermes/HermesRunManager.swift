@@ -179,7 +179,7 @@ public final class HermesRunManager {
                 }
                 if runs[key]?.step == "reconnecting" { setStep("working", key: key) }
                 apply(status.approval, id: id, key: key, client: client)
-            } catch let error as HermesError where error == .unreachable || error == .timedOut {
+            } catch let error as HermesError where error.isTransient {
                 failures += 1
                 if Date().timeIntervalSince(lastContact) > Self.giveUpAfter { throw error }
                 setStep("reconnecting", key: key)
@@ -205,10 +205,10 @@ public final class HermesRunManager {
         }
     }
 
-    static func step(for event: HermesRunEvent) -> String {
+    nonisolated static func step(for event: HermesRunEvent) -> String {
         let tool = event.tool.replacingOccurrences(of: "_", with: " ")
         let detail = event.preview.split(whereSeparator: \.isNewline).first.map(String.init) ?? ""
-        let shown = detail.count > 70 ? detail.prefix(70) + "\u{2026}" : detail[...]
+        let shown = detail.count > 70 ? String(detail.prefix(70)) + "\u{2026}" : detail
         return "using \(tool.isEmpty ? "a tool" : tool)" + (shown.isEmpty ? "" : ": \(shown)")
     }
 
@@ -268,7 +268,7 @@ public final class HermesRunManager {
     }
 
     /// The whole command when it fits on the confirmation card, otherwise its two ends and how much is missing.
-    static func approvalPreview(_ command: String) -> String {
+    nonisolated static func approvalPreview(_ command: String) -> String {
         let line = command.replacingOccurrences(of: "\n", with: " \u{23CE} ")
         guard line.count > 340 else { return line }
         return "\(line.prefix(180)) [\(line.count - 280) characters not shown] \(line.suffix(100))"
@@ -326,12 +326,12 @@ public final class HermesRunManager {
         }
     }
 
-    static func answerText(_ output: String, stoppedShort: Bool) -> String {
+    nonisolated static func answerText(_ output: String, stoppedShort: Bool) -> String {
         let answer = output.isEmpty ? "Wiz finished." : output
         return stoppedShort ? answer + "\n\nWiz stopped before finishing this." : answer
     }
 
-    static func failureText(_ error: String) -> String {
+    nonisolated static func failureText(_ error: String) -> String {
         error.isEmpty ? "Wiz could not finish this." : "Wiz could not finish this: \(error.prefix(240))"
     }
 
@@ -341,6 +341,7 @@ public final class HermesRunManager {
     }
 
     private func showFailure(_ text: String, openSettings: Bool = false) {
+        let action: (@MainActor () -> Void)? = openSettings ? { ErrorPresenter.perform(.openSettings) } : nil
         AppState.shared.appendLog("Wiz: \(text)")
         SoundCuePlayer.shared.play(.error)
         AppState.shared.showReply(
@@ -348,7 +349,7 @@ public final class HermesRunManager {
             autoHideAfter: 8,
             actionLabel: openSettings ? "Open Settings" : nil,
             isError: true,
-            action: openSettings ? { ErrorPresenter.perform(.openSettings) } : nil
+            action: action
         )
     }
 }

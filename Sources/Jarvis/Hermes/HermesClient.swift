@@ -40,6 +40,15 @@ public enum HermesError: Error, Equatable, LocalizedError, Sendable {
         }
     }
 
+    /// True when a run may well still be going and is worth asking about again.
+    public var isTransient: Bool {
+        switch self {
+        case .unreachable, .timedOut: return true
+        case .server(let status, _): return status >= 500
+        default: return false
+        }
+    }
+
     /// True for failures the user fixes in Settings.
     public var isSettingsProblem: Bool {
         switch self {
@@ -333,6 +342,8 @@ public struct HermesClient: Sendable {
         case 401, 403: return .unauthorized
         case 404 where detail?["code"] as? String == "run_not_found" || body.isEmpty: return .runNotFound
         case 429: return .busy
+        // Tailscale answered for the server, but nothing is listening behind it.
+        case 502, 504: return .unreachable
         default:
             let message = detail?["message"] as? String ?? json?["error"] as? String ?? ""
             return .server(status: status, message: LLMNetworking.scrubErrorBody(message, secretKey: key))
