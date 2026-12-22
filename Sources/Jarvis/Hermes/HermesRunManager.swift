@@ -341,7 +341,10 @@ public final class HermesRunManager {
     }
 
     private func showFailure(_ text: String, openSettings: Bool = false) {
-        let action: (@MainActor () -> Void)? = openSettings ? { ErrorPresenter.perform(.openSettings) } : nil
+        var action: (@MainActor () -> Void)?
+        if openSettings {
+            action = { ErrorPresenter.perform(.openSettings) }
+        }
         AppState.shared.appendLog("Wiz: \(text)")
         SoundCuePlayer.shared.play(.error)
         AppState.shared.showReply(
