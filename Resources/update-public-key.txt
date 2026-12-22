@@ -1,0 +1,3 @@
+# Left empty on purpose. This copy of Benson has Wiz in it (docs/wiz.md), and the original project's releases do not:
+# with that project's public key here, Benson would replace itself with one of them and Wiz would be gone.
+# A build without a key never updates itself. New versions are merged in and built again instead.

@@ -37,3 +37,12 @@ It prints an `https://....ts.net` address that only your own devices can open. F
 ## Set up the Mac
 
 Connect the Mac to the same Tailscale account. In Benson's Settings, under **Model & Keys**, fill in **Wiz** with the address and the key, then press **Test Connection**. The key stays in the Keychain and is only sent to that address, over HTTPS.
+
+## New versions of Benson
+
+Benson's own updates are switched off in this version. The official releases do not include Wiz, so installing one would remove it. To get a new version, merge its release tag into this branch and build again:
+
+```
+git pull
+./scripts/build_app.sh
+```

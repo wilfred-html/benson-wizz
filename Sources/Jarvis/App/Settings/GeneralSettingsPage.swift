@@ -95,10 +95,17 @@ struct GeneralSettingsPage: View {
             }
 
             Section("Updates") {
+                SettingsToggle(
+                    title: UpdateText.switchTitle,
+                    detail: UpdateText.switchDetail,
+                    isOn: $appState.updatesAutomatically,
+                    entry: SettingsIndex.updateAutomatically
+                )
+                .disabled(!canUpdateItself)
                 if let tag = appState.availableUpdateTag {
                     SettingsRow(
                         title: "Update available: \(tag)",
-                        detail: "Opens the release on GitHub. Benson never installs updates on its own.",
+                        detail: "Opens the release on GitHub, for you to download.",
                         entry: SettingsIndex.updates
                     ) {
                         Button {
@@ -110,8 +117,12 @@ struct GeneralSettingsPage: View {
                     }
                 } else {
                     SettingsRow(
-                        title: "Automatic check",
-                        detail: "Benson looks for a newer release on GitHub once a day. It never installs one on its own.",
+                        title: canUpdateItself
+                            ? UpdateText.statusTitle(appState.updateStatus, automatic: appState.updatesAutomatically)
+                            : UpdateText.ownBuildTitle,
+                        detail: canUpdateItself
+                            ? UpdateText.statusDetail(appState.updateStatus, automatic: appState.updatesAutomatically)
+                            : UpdateText.ownBuildDetail,
                         entry: SettingsIndex.updates
                     ) {
                         SettingsStatusBadge(text: versionString, tint: .secondary)
@@ -221,6 +232,8 @@ struct GeneralSettingsPage: View {
     private var topBarPositionSummary: String {
         appState.topBarPositions.summary(forDisplay: StatusPillController.shared.currentDisplayKey)
     }
+
+    private var canUpdateItself: Bool { AppUpdater.isConfigured(Bundle.main.infoDictionary) }
 
     private var versionString: String {
         let info = Bundle.main.infoDictionary

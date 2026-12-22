@@ -180,4 +180,12 @@ final class HermesConnectorTests: XCTestCase {
         XCTAssertEqual(SettingsSearch.results(for: "wiz"), [SettingsIndex.hermesAddress, SettingsIndex.hermesKey])
         XCTAssertTrue(SettingsSearch.results(for: "tailscale").contains(SettingsIndex.hermesAddress))
     }
+
+    /// An official release has no Wiz, so a merge that brings the original project's update key back must fail here.
+    func testThisVersionNeverReplacesItselfWithAnOfficialRelease() throws {
+        let root = URL(fileURLWithPath: #filePath).deletingLastPathComponent().deletingLastPathComponent().deletingLastPathComponent()
+        let file = try String(contentsOf: root.appendingPathComponent("Resources/update-public-key.txt"), encoding: .utf8)
+        let key = file.split(whereSeparator: \.isNewline).filter { !$0.hasPrefix("#") }.joined()
+        XCTAssertEqual(key.trimmingCharacters(in: .whitespaces), "")
+    }
 }

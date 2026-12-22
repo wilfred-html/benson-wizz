@@ -6,10 +6,14 @@ on:
     branches: [ main ]
     paths:
       - "windows/**"
+      - "scripts/update_rehearsal.py"
+      - "Resources/update-public-key.txt"
       - ".github/workflows/windows-ci.yml"
   pull_request:
     paths:
       - "windows/**"
+      - "scripts/update_rehearsal.py"
+      - "Resources/update-public-key.txt"
       - ".github/workflows/windows-ci.yml"
   workflow_dispatch:
     inputs:
@@ -61,9 +65,15 @@ jobs:
         shell: pwsh
         run: |
           $req = '{"jsonrpc":"2.0","id":1,"method":"initialize","params":{}}'
-          $resp = $req | & .\dist\Benson-win-x64\Benson.exe --mcp
+          # Benson.exe is a windowed app: PowerShell waits for it and catches its answer only through a pipe.
+          $resp = $req | & .\dist\Benson-win-x64\Benson.exe --mcp | Out-String
           Write-Host $resp
           if ($resp -notmatch '"benson-windows"') { throw "Unexpected MCP response: $resp" }
+
+      # An old copy really becomes a new one here, and tampered, crashing and unusable updates are turned away.
+      - name: Update rehearsal
+        working-directory: .
+        run: python scripts/update_rehearsal.py dotnet
 
       - name: Upload Benson win-x64 artifact
         uses: actions/upload-artifact@v4
