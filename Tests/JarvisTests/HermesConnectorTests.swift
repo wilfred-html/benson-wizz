@@ -186,4 +186,47 @@ final class HermesConnectorTests: XCTestCase {
         let key = file.split(whereSeparator: \.isNewline).filter { !$0.hasPrefix("#") }.joined()
         XCTAssertEqual(key.trimmingCharacters(in: .whitespaces), "")
     }
+
+    // MARK: - Shared context
+
+    private func message(_ role: ConversationMessage.Role, _ text: String) -> ConversationMessage {
+        ConversationMessage(role: role, text: text)
+    }
+
+    func testAFinishedTaskIsReportedWithItsSteps() throws {
+        let messages = [
+            message(.user, "USER COMMAND: older"), message(.assistant, "Replied: old [TASK COMPLETED]"),
+            message(.user, "USER COMMAND: open the budget\nOS: macOS"), message(.assistant, "Ran: open_app Numbers [OK]"),
+            message(.user, "OS: macOS"), message(.assistant, "Replied: Opened it. [TASK COMPLETED]"),
+        ]
+        let activity = try XCTUnwrap(HermesActivity.task("open the budget", in: messages, from: 2))
+        XCTAssertEqual(activity.request, "open the budget")
+        XCTAssertEqual(activity.reply, "Ran: open_app Numbers [OK]\nReplied: Opened it.")
+        XCTAssertTrue(activity.isFinished)
+
+        let cutOff = try XCTUnwrap(HermesActivity.task("open the budget", in: Array(messages.prefix(4)), from: 2))
+        XCTAssertFalse(cutOff.isFinished)
+        XCTAssertNil(HermesActivity.task("side talk", in: messages, from: messages.count), "ignored speech leaves no trace")
+        XCTAssertNil(HermesActivity.task("open the budget", in: Array(messages.prefix(3)), from: 2), "nothing done yet")
+    }
+
+    func testOnlyTheOwnStepsOfATaskAreReported() throws {
+        let messages = [
+            message(.user, "USER COMMAND: first"), message(.assistant, "Ran: click [OK]"),
+            message(.user, "USER COMMAND: second"), message(.assistant, "Replied: done [TASK COMPLETED]"),
+        ]
+        let first = try XCTUnwrap(HermesActivity.task("first", in: messages, from: 0))
+        XCTAssertEqual(first.reply, "Ran: click [OK]")
+        XCTAssertFalse(first.isFinished)
+    }
+
+    func testNotesFromTheServerReachThePromptWithTheirMarker() throws {
+        let json: [String: Any] = ["id": 7, "at": 1_760_000_000.5, "place": "Telegram", "request": "find a hotel", "answer": "The Palms, 90 euros."]
+        let note = try XCTUnwrap(HermesNote(json: json))
+        let text = try XCTUnwrap(HermesSharedContext.background([note]))
+        XCTAssertTrue(text.contains(note.marker))
+        XCTAssertTrue(text.contains("Telegram\nUser: find a hotel\nWiz: The Palms, 90 euros."))
+        XCTAssertNil(HermesSharedContext.background([]))
+        XCTAssertNil(HermesNote(json: ["id": 7]))
+    }
 }

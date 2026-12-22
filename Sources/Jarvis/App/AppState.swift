@@ -814,6 +814,10 @@ public final class AppState: ObservableObject {
         didSet { UserDefaults.standard.set(hermesBaseURL, forKey: "jarvis.hermes.baseURL") }
     }
     @Published public var hasHermesKey: Bool = false
+    /// Benson tells Wiz what it did on this Mac, and learns what the user discussed with Wiz elsewhere.
+    @Published public var sharesContextWithWiz: Bool = UserDefaults.standard.object(forKey: "jarvis.hermes.sharesContext") as? Bool ?? true {
+        didSet { UserDefaults.standard.set(sharesContextWithWiz, forKey: "jarvis.hermes.sharesContext") }
+    }
     @Published public var hasJevKey: Bool = false
     @Published public var hasGeminiDecisionKey: Bool = false
     /// A Groq key saved by an earlier version (it has no field in Settings any more).

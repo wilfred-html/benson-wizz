@@ -129,6 +129,7 @@ public enum SettingsIndex {
 
     public static let hermesAddress = entry("model.hermesAddress", "Wiz address", .modelAndKeys, ["hermes", "server", "vps", "tailscale", "remote agent", "connect"])
     public static let hermesKey = entry("model.hermesKey", "Wiz key", .modelAndKeys, ["hermes", "api_server_key", "keychain", "remote agent"])
+    public static let hermesContext = entry("model.hermesContext", "Share context with Wiz", .modelAndKeys, ["hermes", "telegram", "memory", "history", "sync"])
 
     // MARK: Permissions
     public static let micPermission = entry("permissions.microphone", "Microphone access", .permissions, ["permission", "mic", "privacy", "allow"])
@@ -170,7 +171,7 @@ public enum SettingsIndex {
         wakePhrase, voicePack, transcription, replyVoice, soundChimes, microphone, voiceID, echoCancellation, rememberMacAudio,
 
         provider, apiKey, openRouterSignIn, openRouterModel, customEndpoint, effort,
-        hermesAddress, hermesKey, clickCoordinates,
+        hermesAddress, hermesKey, hermesContext, clickCoordinates,
         numberedMarks, openAITerra, serverWebSearch, helperKeys,
 
         micPermission, accessibilityPermission, screenRecordingPermission, speechPermission,

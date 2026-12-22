@@ -295,6 +295,32 @@ public struct HermesClient: Sendable {
         }
     }
 
+    // MARK: - Shared context (the wiz-context plugin)
+
+    /// False when the server does not have the plugin.
+    func report(_ activity: HermesActivity) async throws -> Bool {
+        try await sharedContext(request("POST", "v1/wiz/activity", body: [
+            "id": activity.id,
+            "request": PrivacyRedactor.redactText(activity.request),
+            "reply": PrivacyRedactor.redactText(activity.reply),
+            "state": activity.isFinished ? "done" : "stopped"
+        ])) != nil
+    }
+
+    /// The latest things the user discussed with Wiz, oldest first, or nil when the server does not have the plugin.
+    func sharedNotes() async throws -> [HermesNote]? {
+        guard let json = try await sharedContext(request("GET", "v1/wiz/activity")) else { return nil }
+        return (json["entries"] as? [[String: Any]] ?? []).compactMap(HermesNote.init(json:))
+    }
+
+    private func sharedContext(_ request: URLRequest) async throws -> [String: Any]? {
+        do {
+            return try await object(for: request)
+        } catch HermesError.runNotFound, HermesError.server(status: 404, message: _) {
+            return nil
+        }
+    }
+
     // MARK: - Transport
 
     private func request(_ method: String, _ path: String, body: [String: Any]? = nil) throws -> URLRequest {

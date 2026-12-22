@@ -46,6 +46,13 @@ struct HermesSettingsSection: View {
                 onClear: clearKey
             )
 
+            SettingsToggle(
+                title: "Share context with Wiz",
+                detail: "Wiz learns what you do with Benson, and Benson learns what you discuss with Wiz, in Telegram too. Text only, never your screen.",
+                isOn: $appState.sharesContextWithWiz,
+                entry: SettingsIndex.hermesContext
+            )
+
             SettingsRow(title: "Connection", detail: "Checks the address and the key.") {
                 Button("Test Connection", action: testConnection)
                     .disabled(check != nil || appState.hermesBaseURL.isEmpty || !appState.hasHermesKey)
@@ -107,8 +114,17 @@ struct HermesSettingsSection: View {
             do {
                 let client = try HermesClient(address: address, apiKey: KeychainStore.load(.hermes))
                 let version = try await client.checkConnection()
+                var text = version.isEmpty ? "Connected to Hermes." : "Connected to Hermes \(version)."
+                if AppState.shared.sharesContextWithWiz {
+                    if try await client.sharedNotes() != nil {
+                        text += " Shared context is on."
+                        HermesSharedContext.shared.sync(now: true)
+                    } else {
+                        text += " For shared context, install the wiz-context plugin on the server (docs/wiz.md)."
+                    }
+                }
                 guard !Task.isCancelled else { return }
-                show(version.isEmpty ? "Connected to Hermes." : "Connected to Hermes \(version).")
+                show(text)
             } catch {
                 guard !Task.isCancelled else { return }
                 show(error.localizedDescription, isProblem: true)

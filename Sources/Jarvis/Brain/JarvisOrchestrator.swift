@@ -1437,6 +1437,9 @@ public final class JarvisOrchestrator {
             if Task.isCancelled { return nil }
 
             var extraUntrusted: [String] = []
+            if let wizBackground = HermesSharedContext.shared.background(for: messagesSnapshot) {
+                extraUntrusted.append(wizBackground)
+            }
             if let selectedText, !selectedText.isEmpty {
                 extraUntrusted.append("SELECTED TEXT:\n\(selectedText)")
             }
@@ -2597,6 +2600,15 @@ public final class JarvisOrchestrator {
         let startedWithErrorReply = (state.phase == .error)
         activeUserCommand = command
         activeCommandIsUntrusted = untrustedOrigin
+        // Wiz hears about work that needed the model, not about every "next tab".
+        let messagesBefore = sessionMessages.count
+        var usedModel = false
+        defer {
+            if usedModel, !untrustedOrigin,
+               let activity = HermesActivity.task(command, in: sessionMessages, from: messagesBefore) {
+                HermesSharedContext.shared.report(activity)
+            }
+        }
         if expansionDepth == 0 {
             typedThisTask = nil
             sentThisTask = false
@@ -2705,6 +2717,8 @@ public final class JarvisOrchestrator {
             }
             return
         }
+
+        usedModel = true
 
         // Typed and model-written commands had no speech onset to warm the connection: open it now, while
         // perception runs (throttled per host, so a voice turn that already warmed it sends nothing).
@@ -3995,6 +4009,9 @@ public final class JarvisOrchestrator {
                 var extraUntrusted: [String] = []
                 if turn == 1, let nameNotFoundNote { extraUntrusted.append(nameNotFoundNote) }
                 if turn == 1 {
+                    if let wizBackground = HermesSharedContext.shared.background(for: sessionMessages) {
+                        extraUntrusted.append(wizBackground)
+                    }
                     // Local MCP servers the user added (none by default, so this adds nothing).
                     if !answerTurn, let mcpSummary = await MCPClientManager.shared.promptSummary() {
                         extraUntrusted.append(mcpSummary)

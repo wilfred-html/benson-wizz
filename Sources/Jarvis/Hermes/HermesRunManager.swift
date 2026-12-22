@@ -295,6 +295,8 @@ public final class HermesRunManager {
     }
 
     private func present(_ status: HermesRunStatus) async {
+        // Benson itself should know the answer too, for "send that to Sarah".
+        HermesSharedContext.shared.sync(now: true)
         await waitUntilQuiet(atMost: 60)
         let state = AppState.shared
         let output = status.output.trimmingCharacters(in: .whitespacesAndNewlines)

@@ -354,6 +354,8 @@ public final class JarvisAppDelegate: NSObject, NSApplicationDelegate, NSPopover
             }
             .store(in: &cancellables)
 
+        HermesSharedContext.shared.start()
+
         // Someone who said yes gets new releases installed (`AppUpdater`). Everyone else gets a passive check shortly
         // after launch and then once a day, which only shows a link. Neither sends anything about the user.
         state.$phase
