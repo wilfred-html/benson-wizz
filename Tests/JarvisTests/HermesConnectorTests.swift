@@ -175,7 +175,7 @@ final class HermesConnectorTests: XCTestCase {
     }
 
     func testSettingsAreSearchable() {
-        XCTAssertEqual(SettingsSearch.results(for: "wiz"), [SettingsIndex.hermesAddress, SettingsIndex.hermesKey])
+        XCTAssertEqual(SettingsSearch.results(for: "wiz"), [SettingsIndex.hermesAddress, SettingsIndex.hermesKey, SettingsIndex.hermesContext])
         XCTAssertTrue(SettingsSearch.results(for: "tailscale").contains(SettingsIndex.hermesAddress))
     }
 
