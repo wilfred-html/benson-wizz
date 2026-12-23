@@ -263,7 +263,7 @@ public final class StatusPillController: NSObject, NSWindowDelegate {
             if isGuideActive {
                 return "Guide \(guideProgressLabel)"
             }
-            return "Working"
+            return liveStatusText == PausePolicy.pausedStatusLabel ? PausePolicy.pausedStatusLabel : "Working"
         }
     }
 
@@ -788,6 +788,8 @@ public final class StatusPillController: NSObject, NSWindowDelegate {
 
     private func triggerVoiceFromBar() {
         let state = AppState.shared
+        // Pressing the microphone during a pause is asking for it back.
+        if state.isPrivacyPaused { PrivacyPause.shared.resume() }
         if !state.isWakeListeningEnabled {
             let status = AVCaptureDevice.authorizationStatus(for: .audio)
             if status == .authorized {

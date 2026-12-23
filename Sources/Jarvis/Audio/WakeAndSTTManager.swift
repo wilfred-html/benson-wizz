@@ -2107,7 +2107,7 @@ public final class WakeAndSTTManager {
     }
 
     public func startListening() {
-        guard !isRunning else { return }
+        guard !isRunning, !AppState.shared.isPrivacyPaused else { return }
         isRunning = true
 
         observeSession()
@@ -2544,7 +2544,7 @@ public final class WakeAndSTTManager {
 
     /// C8: Hold-to-Talk Push-to-Talk key-down — starts capturing immediately with zero wake word and holds open until key-up.
     public func beginPushToTalkCapture() {
-        guard !capturedViaPushToTalk else { return }
+        guard !capturedViaPushToTalk, !AppState.shared.isPrivacyPaused else { return }
         let mode = AppState.shared.pushToTalkMode
         if DarianTTSPlayer.shared.isSpeaking {
             DarianTTSPlayer.shared.stop(unmuteImmediately: true, skipEchoTail: true)

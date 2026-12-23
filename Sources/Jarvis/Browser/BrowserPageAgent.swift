@@ -625,7 +625,7 @@ public final class BrowserPageAgent: @unchecked Sendable {
         scene: ClickScene? = nil
     ) -> (node: AXNodeSnapshot, openedTab: Bool)? {
         let (refs, context, readAt) = lock.withLock { (self.refs, self.context, self.refsReadAt) }
-        guard let context, !refs.isEmpty else { return nil }
+        guard ControlGate.shared.mayAct, let context, !refs.isEmpty else { return nil }
         let pid = context.connection.browserPID
         guard Self.allowed(pid: pid, privacyShieldEnabled: privacyShieldEnabled, excludedAppNames: excludedAppNames) else { return nil }
         let nodes = refs.values.filter { $0.connection === context.connection && $0.tabId == context.tabId }.map(\.node)

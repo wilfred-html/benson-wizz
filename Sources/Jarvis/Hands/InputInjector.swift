@@ -28,6 +28,9 @@ public final class InputInjector: @unchecked Sendable {
     /// `false` = cancel (Control+Option+Escape). Only registered while a confirmation is pending.
     public var onConfirmationHotkey: (@Sendable (Bool) -> Void)?
 
+    /// Control+Option+P: pauses everything Benson sees, hears and does, or resumes it.
+    public var onPrivacyPauseHotkey: (@Sendable () -> Void)?
+
     /// State of the listen-only event tap behind Esc twice, push-to-talk and mouse takeover.
     public enum EventTapHealth: String, Sendable {
         case notStarted
@@ -57,6 +60,8 @@ public final class InputInjector: @unchecked Sendable {
         /// When Benson last posted a synthetic key event (the confirm hotkey ignores presses near it).
         var lastSyntheticKeyAt: CFAbsoluteTime = 0
         var tapCreationFailed: Bool = false
+        /// When the user last clicked or typed, and Benson last posted anything, for telling whose app switch it was.
+        var lastUserInputAt: CFAbsoluteTime = 0
     }
 
     private final class ClipboardRestoreState: @unchecked Sendable {
@@ -226,11 +231,13 @@ public final class InputInjector: @unchecked Sendable {
     private var carbonAbortHotKeyRef: EventHotKeyRef?
     private var carbonConfirmHotKeyRef: EventHotKeyRef?
     private var carbonCancelHotKeyRef: EventHotKeyRef?
+    private var carbonPrivacyHotKeyRef: EventHotKeyRef?
     private static let carbonHotKeySignature: OSType = 0x424E_534E // 'BNSN'
     private static let carbonNotchHotKeyID: UInt32 = 1
     private static let carbonAbortHotKeyID: UInt32 = 2
     private static let carbonConfirmHotKeyID: UInt32 = 3
     private static let carbonCancelHotKeyID: UInt32 = 4
+    private static let carbonPrivacyHotKeyID: UInt32 = 5
     /// A real key press this soon after one of Benson's own synthetic key events is ignored by the
     /// confirm hotkey, so the agent can never approve its own action.
     static let syntheticKeyGuardSeconds: Double = 0.5
@@ -386,6 +393,8 @@ public final class InputInjector: @unchecked Sendable {
             return true
         }
         if allowed {
+            // Closed here, not when the main thread gets to it: a step already under way ends now.
+            ControlGate.shared.stop()
             releaseAllModifiers()
             onDoubleEscapeAbort?()
         }
@@ -431,6 +440,8 @@ public final class InputInjector: @unchecked Sendable {
                     injector.handleConfirmationHotKey(approved: true)
                 case InputInjector.carbonCancelHotKeyID:
                     injector.handleConfirmationHotKey(approved: false)
+                case InputInjector.carbonPrivacyHotKeyID:
+                    injector.onPrivacyPauseHotkey?()
                 default:
                     return OSStatus(eventNotHandledErr)
                 }
@@ -485,6 +496,22 @@ public final class InputInjector: @unchecked Sendable {
             let abortRegistered = (self.carbonAbortHotKeyRef != nil)
             self.lifecycleLock.unlock()
             self.tapState.withLock { $0.carbonAbortHotkeyActive = abortRegistered }
+        }
+    }
+
+    /// Registers Control+Option+P for as long as Benson runs.
+    private func registerCarbonPrivacyHotKey() {
+        runOnMain { [weak self] in
+            guard let self else { return }
+            self.lifecycleLock.lock()
+            defer { self.lifecycleLock.unlock() }
+            guard self.carbonPrivacyHotKeyRef == nil else { return }
+            self.installCarbonHandlerIfNeededLocked()
+            self.carbonPrivacyHotKeyRef = self.registerCarbonHotKeyLocked(
+                id: Self.carbonPrivacyHotKeyID,
+                keyCode: UInt32(kVK_ANSI_P),
+                modifiers: UInt32(controlKey | optionKey)
+            )
         }
     }
 
@@ -564,6 +591,14 @@ public final class InputInjector: @unchecked Sendable {
         CGEvent(source: nil)?.location ?? .zero
     }
 
+    /// True when the user clicked or typed in the last moment, and after anything Benson posted.
+    public func userActedJustNow(within seconds: Double = 1.0) -> Bool {
+        let now = CFAbsoluteTimeGetCurrent()
+        return tapState.withLock {
+            now - $0.lastUserInputAt <= seconds && $0.lastUserInputAt > max($0.lastSyntheticAt, $0.lastSyntheticKeyAt)
+        }
+    }
+
     /// True when macOS Secure Event Input is active (password fields, sudo, Keychain prompts),
     /// where the kernel blocks synthetic keystrokes.
     public func isSecureInputActive() -> Bool {
@@ -576,6 +611,7 @@ public final class InputInjector: @unchecked Sendable {
         let currentNotch = tapState.withLock { $0.notchHotkey }
         registerCarbonNotchHotKey(currentNotch)
         registerCarbonAbortHotKey()
+        registerCarbonPrivacyHotKey()
 
         lifecycleLock.lock()
         if eventTap != nil || isStartingTap {
@@ -672,6 +708,11 @@ public final class InputInjector: @unchecked Sendable {
             return
         }
 
+        if type == .leftMouseDown || type == .keyDown {
+            let at = CFAbsoluteTimeGetCurrent()
+            tapState.withLock { $0.lastUserInputAt = at }
+        }
+
         // C10: Observe physical user clicks non-blockingly for Interactive Guide Mode
         if type == .leftMouseDown {
             if let obs = onUserClickObserved {
@@ -760,6 +801,7 @@ public final class InputInjector: @unchecked Sendable {
                     return prev > 0 ? (now - prev) : 999.0
                 }
                 if delta < 0.35 {
+                    ControlGate.shared.stop()
                     releaseAllModifiers()
                     onDoubleEscapeAbort?()
                     return
@@ -787,8 +829,21 @@ public final class InputInjector: @unchecked Sendable {
         }
     }
 
-    private func tagAndPost(_ event: CGEvent?) {
+    /// The only way Benson's input reaches macOS. Refused once the action's ticket is void (a stop or pause since).
+    @discardableResult
+    private func tagAndPost(_ event: CGEvent?, _ ticket: ControlGate.Ticket) -> Bool {
+        guard let event, ControlGate.shared.isValid(ticket) else { return false }
+        post(event)
+        return true
+    }
+
+    /// Lets go of a button or key that is already down. Always allowed, so a stop never leaves one held.
+    private func postRelease(_ event: CGEvent?) {
         guard let event else { return }
+        post(event)
+    }
+
+    private func post(_ event: CGEvent) {
         event.setIntegerValueField(.eventSourceUserData, value: Self.syntheticEventTag)
         if event.type == .keyDown || event.type == .keyUp || event.type == .flagsChanged {
             let now = CFAbsoluteTimeGetCurrent()
@@ -801,10 +856,11 @@ public final class InputInjector: @unchecked Sendable {
     // MARK: - Mouse Actions (Distance-Scaled Real-Cursor Glide)
 
     public func moveMouse(to point: CGPoint) {
+        guard let ticket = ControlGate.shared.begin() else { return }
         recordSyntheticPoint(point)
         if let ev = CGEvent(mouseEventSource: cachedEventSource, mouseType: .mouseMoved, mouseCursorPosition: point, mouseButton: .left) {
             ev.flags = []
-            tagAndPost(ev)
+            tagAndPost(ev, ticket)
         }
     }
 
@@ -821,6 +877,7 @@ public final class InputInjector: @unchecked Sendable {
     /// Glides the real macOS cursor smoothly along an ease-out curve (snappy 6–10 ms default) right onto
     /// the target before clicking — crisp, instant-feeling, and locked 1:1 with the custom Jarvis cursor.
     public func glideMouse(to target: CGPoint, durationMs: Int = 10) {
+        guard let ticket = ControlGate.shared.begin() else { return }
         let start = currentMouseLocation()
         let dist = hypot(target.x - start.x, target.y - start.y)
         let effectiveDurationMs = Self.scaledGlideDurationMs(distance: dist, maxDurationMs: durationMs)
@@ -832,6 +889,7 @@ public final class InputInjector: @unchecked Sendable {
         let steps = min(5, max(2, Int(dist / 220) + 2))
         let stepSleepUs = useconds_t(max(2_000, (effectiveDurationMs * 1000) / steps))
         for i in 1...steps {
+            guard ControlGate.shared.isValid(ticket) else { return }
             let t = CGFloat(i) / CGFloat(steps)
             let u = 1.0 - t
             let eased = 1.0 - (u * u * u)
@@ -848,6 +906,7 @@ public final class InputInjector: @unchecked Sendable {
     }
 
     public func click(at point: CGPoint, clickCount: Int = 1, rightButton: Bool = false) {
+        guard let ticket = ControlGate.shared.begin() else { return }
         let downType: CGEventType = rightButton ? .rightMouseDown : .leftMouseDown
         let upType: CGEventType = rightButton ? .rightMouseUp : .leftMouseUp
         let button: CGMouseButton = rightButton ? .right : .left
@@ -863,9 +922,9 @@ public final class InputInjector: @unchecked Sendable {
                 up.flags = []
                 down.setIntegerValueField(.mouseEventClickState, value: Int64(n))
                 up.setIntegerValueField(.mouseEventClickState, value: Int64(n))
-                tagAndPost(down)
+                guard tagAndPost(down, ticket) else { break }
                 usleep(12_000)
-                tagAndPost(up)
+                postRelease(up)
                 if n < clickCount { usleep(14_000) }
             }
         }
@@ -883,6 +942,7 @@ public final class InputInjector: @unchecked Sendable {
     /// Animates only Jarvis's HUD cursor, fires a snappy 12 ms click at `point`, waits 10 ms post-up
     /// so target apps register the click, and smoothly restores the physical pointer via `CGWarpMouseCursorPosition`.
     public func clickPreservingCursor(at point: CGPoint, clickCount: Int = 1, rightButton: Bool = false) {
+        guard let ticket = ControlGate.shared.begin() else { return }
         let savedCursor = currentMouseLocation()
         let downType: CGEventType = rightButton ? .rightMouseDown : .leftMouseDown
         let upType: CGEventType = rightButton ? .rightMouseUp : .leftMouseUp
@@ -899,9 +959,9 @@ public final class InputInjector: @unchecked Sendable {
                 up.flags = []
                 down.setIntegerValueField(.mouseEventClickState, value: Int64(n))
                 up.setIntegerValueField(.mouseEventClickState, value: Int64(n))
-                tagAndPost(down)
+                guard tagAndPost(down, ticket) else { break }
                 usleep(12_000)
-                tagAndPost(up)
+                postRelease(up)
                 if n < clickCount { usleep(14_000) }
             }
         }
@@ -926,6 +986,7 @@ public final class InputInjector: @unchecked Sendable {
     /// sets clickState=1 & pressure=1.0, holds 45 ms on mouseDown before moving, stamps per-step
     /// deltaX/deltaY on `.leftMouseDragged`, and holds 35 ms at `end` before `.leftMouseUp`.
     public func drag(from start: CGPoint, to end: CGPoint) {
+        guard let ticket = ControlGate.shared.begin() else { return }
         glideMouse(to: start, durationMs: 80)
         usleep(18_000)
         recordSyntheticPoint(start)
@@ -933,7 +994,7 @@ public final class InputInjector: @unchecked Sendable {
             down.flags = []
             down.setIntegerValueField(.mouseEventClickState, value: 1)
             down.setDoubleValueField(.mouseEventPressure, value: 1.0)
-            tagAndPost(down)
+            guard tagAndPost(down, ticket) else { return }
         }
         usleep(45_000)
 
@@ -948,22 +1009,38 @@ public final class InputInjector: @unchecked Sendable {
                 dragEv.setIntegerValueField(.mouseEventDeltaX, value: Int64((p.x - prev.x).rounded()))
                 dragEv.setIntegerValueField(.mouseEventDeltaY, value: Int64((p.y - prev.y).rounded()))
                 dragEv.setDoubleValueField(.mouseEventPressure, value: 1.0)
-                tagAndPost(dragEv)
+                guard tagAndPost(dragEv, ticket) else {
+                    dropBack(at: start)
+                    return
+                }
             }
             prev = p
             onCursorGlideFrame?(p)
             usleep(12_000)
         }
         usleep(35_000)
+        guard ControlGate.shared.isValid(ticket) else {
+            dropBack(at: start)
+            return
+        }
         if let up = CGEvent(mouseEventSource: cachedEventSource, mouseType: .leftMouseUp, mouseCursorPosition: end, mouseButton: .left) {
             up.flags = []
             up.setIntegerValueField(.mouseEventClickState, value: 1)
-            tagAndPost(up)
+            postRelease(up)
         }
+    }
+
+    /// Stopped halfway through a drag: lets go where it was picked up, so nothing is dropped somewhere new.
+    private func dropBack(at start: CGPoint) {
+        recordSyntheticPoint(start)
+        let up = CGEvent(mouseEventSource: cachedEventSource, mouseType: .leftMouseUp, mouseCursorPosition: start, mouseButton: .left)
+        up?.flags = []
+        postRelease(up)
     }
 
     /// Background Mode drag: HTML5/canvas-safe drag without gliding physical cursor, restoring via `CGWarpMouseCursorPosition`.
     public func dragPreservingCursor(from start: CGPoint, to end: CGPoint) {
+        guard let ticket = ControlGate.shared.begin() else { return }
         let savedCursor = currentMouseLocation()
         onCursorGlideFrame?(start)
         moveMouse(to: start)
@@ -973,7 +1050,7 @@ public final class InputInjector: @unchecked Sendable {
             down.flags = []
             down.setIntegerValueField(.mouseEventClickState, value: 1)
             down.setDoubleValueField(.mouseEventPressure, value: 1.0)
-            tagAndPost(down)
+            guard tagAndPost(down, ticket) else { return }
         }
         usleep(45_000)
 
@@ -988,17 +1065,24 @@ public final class InputInjector: @unchecked Sendable {
                 dragEv.setIntegerValueField(.mouseEventDeltaX, value: Int64((p.x - prev.x).rounded()))
                 dragEv.setIntegerValueField(.mouseEventDeltaY, value: Int64((p.y - prev.y).rounded()))
                 dragEv.setDoubleValueField(.mouseEventPressure, value: 1.0)
-                tagAndPost(dragEv)
+                guard tagAndPost(dragEv, ticket) else {
+                    dropBack(at: start)
+                    return
+                }
             }
             prev = p
             onCursorGlideFrame?(p)
             usleep(12_000)
         }
         usleep(35_000)
+        guard ControlGate.shared.isValid(ticket) else {
+            dropBack(at: start)
+            return
+        }
         if let up = CGEvent(mouseEventSource: cachedEventSource, mouseType: .leftMouseUp, mouseCursorPosition: end, mouseButton: .left) {
             up.flags = []
             up.setIntegerValueField(.mouseEventClickState, value: 1)
-            tagAndPost(up)
+            postRelease(up)
         }
         usleep(25_000)
         warpRestorePhysicalCursor(to: savedCursor)
@@ -1035,6 +1119,7 @@ public final class InputInjector: @unchecked Sendable {
         preserveCursor: Bool = true,
         totalPixelsX: Int32 = 0
     ) {
+        guard let ticket = ControlGate.shared.begin() else { return }
         let savedCursor: CGPoint?
         if let point {
             if preserveCursor {
@@ -1076,7 +1161,7 @@ public final class InputInjector: @unchecked Sendable {
             if chunkY != 0 || chunkX != 0 {
                 if let scrollEv = CGEvent(scrollWheelEvent2Source: cachedEventSource, units: .pixel, wheelCount: 2, wheel1: chunkY, wheel2: chunkX, wheel3: 0) {
                     scrollEv.flags = []
-                    tagAndPost(scrollEv)
+                    guard tagAndPost(scrollEv, ticket) else { return }
                 }
             }
             if i < count - 1 {
@@ -1164,6 +1249,7 @@ public final class InputInjector: @unchecked Sendable {
     /// for `Cmd+V` dispatch and restores the user's prior pasteboard asynchronously after 180 ms via a
     /// lock-protected, `changeCount`-guarded, cancellable token (preserving the original snapshot across rapid back-to-back pastes).
     private func pastePreservingClipboard(_ text: String) -> Bool {
+        guard ControlGate.shared.mayAct else { return false }
         let pb = NSPasteboard.general
         let initialChangeCount = pb.changeCount
         let isOwnPending = clipboardRestore.isOurPendingPaste(changeCount: initialChangeCount)
@@ -1208,7 +1294,7 @@ public final class InputInjector: @unchecked Sendable {
     }
 
     public func typeText(_ text: String, isMessagingContext: Bool = false) {
-        guard !text.isEmpty else { return }
+        guard !text.isEmpty, let ticket = ControlGate.shared.begin() else { return }
 
         // Fast pasteboard-preserving Cmd+V path for long safe text (>120 chars) when Secure Input is inactive
         if text.count > Self.inlineTypingMaxLength,
@@ -1269,14 +1355,15 @@ public final class InputInjector: @unchecked Sendable {
                         up.flags = []
                         down.keyboardSetUnicodeString(stringLength: slice.count, unicodeString: &slice)
                         up.keyboardSetUnicodeString(stringLength: slice.count, unicodeString: &slice)
-                        tagAndPost(down)
+                        guard tagAndPost(down, ticket) else { return }
                         usleep(postDownUs)
-                        tagAndPost(up)
+                        postRelease(up)
                     }
                     usleep(interChunkUs)
                 }
             }
             if lineIdx < lines.count - 1 {
+                guard ControlGate.shared.isValid(ticket) else { return }
                 if useShiftReturn {
                     _ = pressKey("return", modifiers: ["shift"])
                 } else {
@@ -1319,7 +1406,7 @@ public final class InputInjector: @unchecked Sendable {
         }
 
         let keyLow = trimmedKey.lowercased()
-        guard let code = Self.keyCode(for: keyLow) else { return false }
+        guard let code = Self.keyCode(for: keyLow), let ticket = ControlGate.shared.begin() else { return false }
 
         var flags: CGEventFlags = []
         var modEntries: [(code: CGKeyCode, flag: CGEventFlags)] = []
@@ -1365,19 +1452,22 @@ public final class InputInjector: @unchecked Sendable {
             if let modDown = CGEvent(keyboardEventSource: src, virtualKey: entry.code, keyDown: true) {
                 modDown.type = .flagsChanged
                 modDown.flags = activeFlags
-                tagAndPost(modDown)
+                tagAndPost(modDown, ticket)
             }
         }
         if !modEntries.isEmpty { usleep(4_000) }
 
         let holdUs: useconds_t = 12_000
+        var pressed = false
         if let down = CGEvent(keyboardEventSource: src, virtualKey: code, keyDown: true),
            let up = CGEvent(keyboardEventSource: src, virtualKey: code, keyDown: false) {
             down.flags = flags
             up.flags = flags
-            tagAndPost(down)
-            usleep(holdUs)
-            tagAndPost(up)
+            if tagAndPost(down, ticket) {
+                pressed = true
+                usleep(holdUs)
+                postRelease(up)
+            }
         }
 
         if !modEntries.isEmpty {
@@ -1387,11 +1477,11 @@ public final class InputInjector: @unchecked Sendable {
                 if let modUp = CGEvent(keyboardEventSource: src, virtualKey: entry.code, keyDown: false) {
                     modUp.type = .flagsChanged
                     modUp.flags = activeFlags
-                    tagAndPost(modUp)
+                    postRelease(modUp)
                 }
             }
         }
-        return true
+        return pressed
     }
 
     @discardableResult
@@ -1407,6 +1497,7 @@ public final class InputInjector: @unchecked Sendable {
 
     /// macOS's own window tiling (macOS 15 and later): Globe-Control with an arrow, or with F to fill the screen.
     public func pressTilingShortcut(_ layout: WindowArranger.Layout) {
+        guard let ticket = ControlGate.shared.begin() else { return }
         let key: (code: Int, flags: CGEventFlags)
         switch layout {
         case .left: key = (kVK_LeftArrow, [.maskControl, .maskSecondaryFn, .maskNumericPad])
@@ -1418,14 +1509,15 @@ public final class InputInjector: @unchecked Sendable {
               let up = CGEvent(keyboardEventSource: source, virtualKey: CGKeyCode(key.code), keyDown: false) else { return }
         down.flags = key.flags
         up.flags = key.flags
-        tagAndPost(down)
+        guard tagAndPost(down, ticket) else { return }
         usleep(12_000)
-        tagAndPost(up)
+        postRelease(up)
     }
 
     /// Native macOS HID system-defined media/hardware keys (<1 ms, zero subprocesses):
     /// `0=soundUp, 1=soundDown, 2=brightnessUp, 3=brightnessDown, 7=mute, 16=playPause, 17=nextTrack, 18=prevTrack`.
     public func postMediaKey(_ keyType: Int32, repeatCount: Int = 1) {
+        guard let ticket = ControlGate.shared.begin() else { return }
         let count = max(1, min(repeatCount, 6))
         for i in 0..<count {
             let downData1 = (Int(keyType) << 16) | (0xa << 8)
@@ -1441,7 +1533,7 @@ public final class InputInjector: @unchecked Sendable {
                 data1: downData1,
                 data2: -1
             )?.cgEvent {
-                tagAndPost(down)
+                guard tagAndPost(down, ticket) else { return }
             }
             usleep(12_000)
             if let up = NSEvent.otherEvent(
@@ -1455,7 +1547,7 @@ public final class InputInjector: @unchecked Sendable {
                 data1: upData1,
                 data2: -1
             )?.cgEvent {
-                tagAndPost(up)
+                postRelease(up)
             }
             if i < count - 1 { usleep(20_000) }
         }
@@ -1473,7 +1565,7 @@ public final class InputInjector: @unchecked Sendable {
             if let ev = CGEvent(keyboardEventSource: src, virtualKey: code, keyDown: false) {
                 ev.type = .flagsChanged
                 ev.flags = []
-                tagAndPost(ev)
+                postRelease(ev)
             }
         }
     }

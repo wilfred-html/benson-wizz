@@ -654,7 +654,7 @@ public final class AccessibilityEngine: @unchecked Sendable {
             ? mainDisplayBounds.size
             : CGSize(width: 1440, height: 900)
 
-        guard let frontApp = NSWorkspace.shared.frontmostApplication else {
+        guard ControlGate.shared.mayLook, let frontApp = NSWorkspace.shared.frontmostApplication else {
             return DesktopContextSnapshot(
                 appName: "Unknown",
                 bundleID: "",
@@ -1674,6 +1674,7 @@ public final class AccessibilityEngine: @unchecked Sendable {
         privacyShieldEnabled: Bool = true,
         excludedAppNames: Set<String> = []
     ) -> Bool {
+        guard ControlGate.shared.mayAct else { return false }
         guard isTrusted(prompt: false) else { return false }
         let sysWide = AXUIElementCreateSystemWide()
         AXUIElementSetMessagingTimeout(sysWide, 0.15)
@@ -1867,6 +1868,7 @@ public final class AccessibilityEngine: @unchecked Sendable {
             return .targetNotFound
         }
 
+        guard ControlGate.shared.mayAct else { return .targetNotFound }
         if editResult.didModifyText {
             var valueSettable: DarwinBoolean = false
             let settableErr = AXUIElementIsAttributeSettable(focusedEl, kAXValueAttribute as CFString, &valueSettable)
@@ -1981,6 +1983,7 @@ public final class AccessibilityEngine: @unchecked Sendable {
         excludedAppNames: Set<String> = [],
         privacyShieldEnabled: Bool = true
     ) -> (ok: Bool, detail: String, matchedTitle: String?) {
+        guard ControlGate.shared.mayAct else { return (false, ControlGate.refusal, nil) }
         let q = query.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !q.isEmpty else { return (false, "Empty menu target", nil) }
         guard isTrusted(prompt: false) else { return (false, "Accessibility permission not granted", nil) }
@@ -2016,6 +2019,7 @@ public final class AccessibilityEngine: @unchecked Sendable {
             return (false, "Menu item '\(q)' not found in \(appName)", nil)
         }
 
+        guard ControlGate.shared.mayAct else { return (false, ControlGate.refusal, nil) }
         InputClock.noteInput()
         let err = AXUIElementPerformAction(target.element, kAXPressAction as CFString)
         if err == .success {
@@ -2144,6 +2148,7 @@ public final class AccessibilityEngine: @unchecked Sendable {
         privacyShieldEnabled: Bool = true,
         excludedAppNames: Set<String> = []
     ) -> (ok: Bool, detail: String) {
+        guard ControlGate.shared.mayAct else { return (false, ControlGate.refusal) }
         guard isTrusted(prompt: false) else { return (false, "AX not trusted") }
         let sysWide = AXUIElementCreateSystemWide()
         AXUIElementSetMessagingTimeout(sysWide, 0.15)
@@ -2202,6 +2207,7 @@ public final class AccessibilityEngine: @unchecked Sendable {
                 if let frame = frameAttr(node), (frame.width > 360 || frame.height > 120) {
                     return (false, "Large container (\(Int(frame.width))x\(Int(frame.height))) — use coordinate click")
                 }
+                guard ControlGate.shared.mayAct else { return (false, ControlGate.refusal) }
                 InputClock.noteInput()
                 if AXUIElementPerformAction(node, kAXPressAction as CFString) == .success {
                     return (true, "Background AXPress at (\(Int(globalPoint.x)),\(Int(globalPoint.y)))")
@@ -2226,6 +2232,7 @@ public final class AccessibilityEngine: @unchecked Sendable {
         privacyShieldEnabled: Bool = true,
         excludedAppNames: Set<String> = []
     ) -> (ok: Bool, point: CGPoint?, detail: String) {
+        guard ControlGate.shared.mayAct else { return (false, nil, ControlGate.refusal) }
         // A web page control listed by Benson's browser extension: pressed through the page.
         if let pageResult = BrowserPageAgent.shared.press(id: id, backgroundOnly: backgroundOnly) {
             return pageResult
@@ -2239,6 +2246,7 @@ public final class AccessibilityEngine: @unchecked Sendable {
         if let reason = blockedAppReason(for: el, privacyShieldEnabled: privacyShieldEnabled, excludedAppNames: excludedAppNames) {
             return (false, nil, reason)
         }
+        guard ControlGate.shared.mayAct else { return (false, nil, ControlGate.refusal) }
         InputClock.noteInput()
         let err = AXUIElementPerformAction(el, kAXPressAction as CFString)
         if err == .success {
@@ -2268,6 +2276,7 @@ public final class AccessibilityEngine: @unchecked Sendable {
         privacyShieldEnabled: Bool = true,
         excludedAppNames: Set<String> = []
     ) -> (ok: Bool, point: CGPoint?, detail: String) {
+        guard ControlGate.shared.mayAct else { return (false, nil, ControlGate.refusal) }
         // A web page field listed by Benson's browser extension: filled through the page.
         if let pageResult = BrowserPageAgent.shared.setValue(id: id, value: value, backgroundOnly: backgroundOnly) {
             return pageResult
@@ -2324,6 +2333,7 @@ public final class AccessibilityEngine: @unchecked Sendable {
                     break
                 }
             }
+            guard ControlGate.shared.mayAct else { return (false, pt, ControlGate.refusal) }
             guard focusedTextInput else {
                 return (false, pt, "Refused Cmd+A after clicking #\(id): focus did not land on a text input")
             }

@@ -689,7 +689,7 @@ public final class ScreenVisionEngine: @unchecked Sendable {
         captureSystemAudio: Bool = false,
         audioBufferSeconds: Int = 90
     ) {
-        guard hasScreenRecordingPermission() else { return }
+        guard ControlGate.shared.mayLook, hasScreenRecordingPermission() else { return }
         let key = Self.excludedAppsCacheKey(privacyShieldEnabled: privacyShieldEnabled, excludedAppNames: excludedAppNames)
         let clampedAudioSecs = max(30, min(180, audioBufferSeconds))
         if captureSystemAudio {
@@ -1178,6 +1178,11 @@ public final class ScreenVisionEngine: @unchecked Sendable {
                 try? stream.addStreamOutput(output, type: SCStreamOutputType.audio, sampleHandlerQueue: audioStreamQueue)
             }
             try await stream.startCapture()
+            guard ControlGate.shared.mayLook else {
+                lock.withLock { isBufferStarting = false }
+                try? await stream.stopCapture()
+                return
+            }
 
             let needsFPSResync: Bool = lock.withLock {
                 liveStream = stream
@@ -1459,6 +1464,7 @@ public final class ScreenVisionEngine: @unchecked Sendable {
     /// BGRA dHash), `.idle` (refreshes timestamps and confirms no-op actions without overwriting `latestRaw`),
     /// and `.suspended`/`.stopped`/`.blank` (clears cached buffers), waking any event-driven settle waiters.
     private func handleLiveStreamEvent(_ event: LiveStreamEvent) {
+        guard ControlGate.shared.mayLook else { return }
         let now = CFAbsoluteTimeGetCurrent()
         switch event {
         case .complete(let pixelBuffer, let dirtyNormalizedTopLeft, let dirtyRects, let ageSeconds):
@@ -1824,6 +1830,7 @@ public final class ScreenVisionEngine: @unchecked Sendable {
         maxWidth: Int = 1280,
         jpegQuality: CGFloat = ScreenshotPolicy.standardJPEGQuality
     ) async throws -> CapturedFrame {
+        guard ControlGate.shared.mayLook else { throw VisionError.paused }
         let clock = ContinuousClock()
         let start = clock.now
         let excludedKey = Self.excludedAppsCacheKey(privacyShieldEnabled: privacyShieldEnabled, excludedAppNames: excludedAppNames)
@@ -2363,6 +2370,7 @@ public final class ScreenVisionEngine: @unchecked Sendable {
         config.scalesToFit = true
         config.colorSpaceName = CGColorSpace.sRGB
 
+        guard ControlGate.shared.mayLook else { throw VisionError.paused }
         var cgImage = try await SCScreenshotManager.captureImage(contentFilter: filter, configuration: config)
         let encodedSize = CGSize(width: cgImage.width, height: cgImage.height)
 
@@ -2999,7 +3007,7 @@ public final class ScreenVisionEngine: @unchecked Sendable {
         config.width = 160
         config.height = 100
         config.showsCursor = false
-        guard let img = try? await SCScreenshotManager.captureImage(contentFilter: filter, configuration: config) else {
+        guard ControlGate.shared.mayLook, let img = try? await SCScreenshotManager.captureImage(contentFilter: filter, configuration: config) else {
             return nil
         }
         return Self.computeDHash(img)
@@ -3289,6 +3297,7 @@ public final class ScreenVisionEngine: @unchecked Sendable {
         config.showsCursor = false
         config.colorSpaceName = CGColorSpace.sRGB
 
+        guard ControlGate.shared.mayLook else { throw VisionError.paused }
         let cgImage = try await SCScreenshotManager.captureImage(contentFilter: filter, configuration: config)
         if !triedFastRing {
             if let fastHit = try PrivacyRedactor.findNonSecretText(
@@ -4038,10 +4047,12 @@ public final class ScreenVisionEngine: @unchecked Sendable {
     public enum VisionError: Error, LocalizedError {
         case noDisplay
         case encodeFailed
+        case paused
 
         public var errorDescription: String? {
             switch self {
             case .noDisplay: return "No active display found"
+            case .paused: return "Screen capture is paused"
             case .encodeFailed: return "Failed to encode screenshot JPEG"
             }
         }

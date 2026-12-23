@@ -344,6 +344,7 @@ public final class JarvisAppDelegate: NSObject, NSApplicationDelegate, NSPopover
             .sink { note in
                 let pid = (note.userInfo?[NSWorkspace.applicationUserInfoKey] as? NSRunningApplication)?.processIdentifier
                 AppState.shared.handleWorkspaceAppChanged(activePID: pid)
+                JarvisOrchestrator.shared.noteAppActivated(pid: pid)
             }
             .store(in: &cancellables)
         wsCenter.publisher(for: NSWorkspace.didTerminateApplicationNotification)
@@ -351,6 +352,14 @@ public final class JarvisAppDelegate: NSObject, NSApplicationDelegate, NSPopover
             .sink { note in
                 let pid = (note.userInfo?[NSWorkspace.applicationUserInfoKey] as? NSRunningApplication)?.processIdentifier
                 AppState.shared.handleWorkspaceAppChanged(terminatedPID: pid)
+            }
+            .store(in: &cancellables)
+
+        // A display that comes or goes moves everything: a card about the old layout no longer stands.
+        NotificationCenter.default.publisher(for: NSApplication.didChangeScreenParametersNotification)
+            .receive(on: RunLoop.main)
+            .sink { _ in
+                SafetyGate.shared.invalidatePendingConfirmation("the displays changed", onlyOnScreen: true)
             }
             .store(in: &cancellables)
 
@@ -600,6 +609,11 @@ public final class JarvisAppDelegate: NSObject, NSApplicationDelegate, NSPopover
                 NotchCommandBarController.shared.toggle()
             }
         }
+        InputInjector.shared.onPrivacyPauseHotkey = {
+            Task { @MainActor in
+                PrivacyPause.shared.toggle()
+            }
+        }
         InputInjector.shared.onHumanMouseOverride = {
             Task { @MainActor in
                 JarvisOrchestrator.shared.pauseForUserTakeover()
@@ -795,7 +809,8 @@ public final class JarvisAppDelegate: NSObject, NSApplicationDelegate, NSPopover
         let decision = ScreenCaptureResidency.decide(
             isSessionAwake: isAwake,
             phase: phase,
-            hasRunningTask: JarvisOrchestrator.shared.hasRunningTask
+            hasRunningTask: JarvisOrchestrator.shared.hasRunningTask,
+            isPaused: !ControlGate.shared.mayLook
         )
         switch decision {
         case .run:
@@ -958,7 +973,7 @@ public final class JarvisAppDelegate: NSObject, NSApplicationDelegate, NSPopover
         let state = AppState.shared
         guard state.isListeningPausedForLock else { return }
         state.isListeningPausedForLock = false
-        if wasListeningBeforeLock && state.isWakeListeningEnabled && !WakeAndSTTManager.shared.isRunning {
+        if wasListeningBeforeLock && state.isWakeListeningEnabled && !state.isPrivacyPaused && !WakeAndSTTManager.shared.isRunning {
             WakeAndSTTManager.shared.startListening()
         }
         wasListeningBeforeLock = false

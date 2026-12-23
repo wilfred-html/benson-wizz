@@ -575,6 +575,8 @@ public final class AppState: ObservableObject {
     @Published public var isHoldingForVoice: Bool = false
     /// True while a task is paused because the user took the mouse (the status pill shows a Resume button).
     @Published public var pausedByUserTakeover: Bool = false
+    /// True while everything is paused on purpose (see `PrivacyPause`): no screen, microphone or actions.
+    @Published public var isPrivacyPaused: Bool = false
     /// C13: Compact clickable Mini-PiP preview of background CDP browser actions.
     @Published public var backgroundPiPThumbnail: Data? = nil
     @Published public var backgroundPiPTabID: String? = nil

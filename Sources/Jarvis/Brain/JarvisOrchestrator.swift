@@ -501,6 +501,21 @@ public final class JarvisOrchestrator {
     private var activeCommandIsUntrusted = false
     /// What this command typed, and whether it then sent it (Return or a Send button), for the completion check.
     private var typedThisTask: String?
+    private var taskStartedAt = Date.distantPast
+    /// Tasks whose code is still running, including one that was cancelled a moment ago.
+    private var runningPipelines: Set<UUID> = []
+    /// Until when an app coming to the front is Benson's own doing (seconds of uptime).
+    private var ownActivationUntil: TimeInterval = 0
+    /// Messages that went out in the last minutes, and the app the last one went out of in this task.
+    private var sentLedger = SentLedger()
+    private var lastSend: (bundleID: String, taskID: UUID)?
+    /// Title of the window the send being judged would go out of.
+    private var lastSendPlace = ""
+    private var ownedTabs = OwnedTabs()
+    /// Sites that refused automated access in this task: no other route to them is tried.
+    private var refusingHosts: Set<String> = []
+    /// Sign-in windows already handed to the user in this task.
+    private var handedOverSignIns: Set<String> = []
     private var sentThisTask = false
 
     // Saved skills (see the "Saved skills" section at the end of this file).
@@ -548,23 +563,37 @@ public final class JarvisOrchestrator {
 
     /// The user moved the mouse while Benson was acting. Stop acting immediately but keep the task, the
     /// steering queue and the history, so it can be resumed. Esc twice and the abort hotkey still hard-stop.
-    public func pauseForUserTakeover() {
+    public func pauseForUserTakeover(_ reason: PausePolicy.Reason = .mouse) {
         InputInjector.shared.setAgentActing(false)
         guard activeTask != nil else { return }
         InputInjector.shared.releaseAllModifiers()
         guard userPause == nil else { return }
+        ControlGate.shared.pause(.takeover)
         userPause = (activeTaskID, Date())
         pauseEventCount += 1
         activeWaitTask?.cancel()
         activeWaitTask = nil
 
+        // The plan being made is for the screen as it was. It is dropped, and made again after the user resumes.
+        activeStreamRunner?.haltForSteering()
+        if let cancelPlan = inFlightPlanCancel {
+            inFlightPlanCancel = nil
+            planCancelledForSteering = true
+            cancelPlan()
+        }
+        cancelSpeculativeDraft()
+        cancelWarmPerception()
+        ScreenVisionEngine.shared.setBackgroundFramePreparation(false)
+        ScreenVisionEngine.shared.stopLiveBuffer()
+
         let state = AppState.shared
+        state.clearBackgroundPiP()
         state.pausedByUserTakeover = true
         state.liveStatusText = PausePolicy.pausedStatusLabel
         state.phase = .acting
         state.hideAgentCursor()
         StatusPillController.shared.syncNow(appState: state)
-        state.appendLog("Paused: you moved the mouse. Click Resume or say \"continue\".")
+        state.appendLog(reason.logLine)
 
         let pausedTaskID = activeTaskID
         pauseExpiryTask?.cancel()
@@ -575,9 +604,19 @@ public final class JarvisOrchestrator {
         }
     }
 
+    /// An app came to the front. When the user brought it there while a task was working on the screen, the task lets
+    /// go: its next click was planned for the window the user just left. Background Mode is made for this and carries on.
+    public func noteAppActivated(pid: pid_t?) {
+        guard activeTask != nil, activeTaskActed, userPause == nil, !AppState.shared.backgroundModeEnabled,
+              ProcessInfo.processInfo.systemUptime > ownActivationUntil,
+              let pid, pid != getpid(), InputInjector.shared.userActedJustNow() else { return }
+        pauseForUserTakeover(.switchedApp)
+    }
+
     /// Carry on with the paused task. The pipeline takes a fresh look at the screen before it acts again.
     public func resumeFromUserPause() {
-        guard userPause != nil else { return }
+        guard userPause != nil, !AppState.shared.isPrivacyPaused else { return }
+        ControlGate.shared.resume(.takeover)
         userPause = nil
         pauseExpiryTask?.cancel()
         pauseExpiryTask = nil
@@ -609,10 +648,11 @@ public final class JarvisOrchestrator {
     /// Clears pause state when the task is cancelled or replaced, and releases a pipeline waiting on it.
     private func clearPauseForCancellation() {
         guard userPause != nil || pauseContinuation != nil else { return }
+        ControlGate.shared.resume(.takeover)
         userPause = nil
         pauseExpiryTask?.cancel()
         pauseExpiryTask = nil
-        AppState.shared.pausedByUserTakeover = false
+        AppState.shared.pausedByUserTakeover = AppState.shared.isPrivacyPaused
         let waiting = pauseContinuation
         pauseContinuation = nil
         waiting?.resume(returning: false)
@@ -820,6 +860,7 @@ public final class JarvisOrchestrator {
         }
 
         cancelSpeculativeDraft()
+        ControlGate.shared.openForNewWork()
         isLiveDictationActive = true
 
         let bgMode = state.backgroundModeEnabled
@@ -992,6 +1033,7 @@ public final class JarvisOrchestrator {
         let frontPID = frontApp?.processIdentifier ?? 0
         let screens = Self.screenVisibleFramesTopLeft()
         let selfBundle = Bundle.main.bundleIdentifier ?? ""
+        ControlGate.shared.openForNewWork()
         let prev = liveScrollChain
         let scrollToken = UUID()
         liveScrollToken = scrollToken
@@ -1132,7 +1174,7 @@ public final class JarvisOrchestrator {
     }
 
     public func startSpeculativeDraft(_ draftCommand: String, fromOpenSession: Bool) {
-        guard activeTask == nil else { return }
+        guard activeTask == nil, ControlGate.shared.mayLook else { return }
         guard liveScrollChain == nil, (CFAbsoluteTimeGetCurrent() - lastLiveScrollEndedAt) >= 0.75 else { return }
         let trimmed = draftCommand.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty,
@@ -1866,11 +1908,7 @@ public final class JarvisOrchestrator {
             return
         }
 
-        // "continue" while a task is paused resumes that task instead of starting a new one.
-        if userPause != nil, PausePolicy.isResumeCommand(trimmed, wakeWord: AppState.shared.wakeWord) {
-            resumeFromUserPause()
-            return
-        }
+        if answersPause(trimmed, fromOpenMic: fromOpenSession || untrustedOrigin) { return }
 
         // Ignore tiny 1-word open-mic breath/filler fragments ("or", "um", bare "Jarvis") at $0!
         if fromOpenSession && !untrustedOrigin && WakeAndSTTManager.isTrivialOpenSessionNoise(trimmed, wakeWord: AppState.shared.wakeWord) {
@@ -1958,15 +1996,25 @@ public final class JarvisOrchestrator {
         let taskID = UUID()
         activeTaskID = taskID
         activeTaskActed = false
+        taskStartedAt = Date()
         sessionMessageCountAtTaskStart = sessionMessages.count
         activeTask = Task { @MainActor [weak self] in
             guard let self else { return }
             defer {
+                self.runningPipelines.remove(taskID)
                 if self.activeTaskID == taskID {
                     self.activeTask = nil
                     self.activeStreamRunner = nil
                 }
             }
+            // The gate stays closed until the replaced task has let go, so none of its steps slips in with this one's.
+            let patience = ProcessInfo.processInfo.systemUptime + 0.25
+            while !self.runningPipelines.isEmpty, ProcessInfo.processInfo.systemUptime < patience {
+                try? await Task.sleep(nanoseconds: 5_000_000)
+            }
+            guard self.isTaskStillCurrent(taskID) else { return }
+            self.runningPipelines.insert(taskID)
+            ControlGate.shared.openForNewWork()
             await ownScroll?.value
             guard self.isTaskStillCurrent(taskID) else { return }
             await self.runCommandPipeline(
@@ -2154,16 +2202,12 @@ public final class JarvisOrchestrator {
             handleUserCommand(trimmed, fromOpenSession: fromOpenSession)
             return
         }
+        if answersPause(trimmed, fromOpenMic: fromOpenSession) { return }
 
         // Mid-task, "ask Wiz to ..." is a request of its own, not a note for the running task.
         if let wizCommand = HermesVoiceCommand.parse(Self.stripLeadingFillersAndPoliteLead(trimmed)) {
             HermesRunManager.shared.handle(wizCommand)
             voiceHoldHeardNothingForBenson()
-            return
-        }
-
-        if userPause != nil, PausePolicy.isResumeCommand(trimmed, wakeWord: AppState.shared.wakeWord) {
-            resumeFromUserPause()
             return
         }
 
@@ -2219,6 +2263,27 @@ public final class JarvisOrchestrator {
         enqueueSteeringNoteNow(trimmed)
     }
 
+    /// Starts, ends or upholds a pause. True when these words were about a pause, or came during one and must wait.
+    private func answersPause(_ text: String, fromOpenMic: Bool) -> Bool {
+        let state = AppState.shared
+        if userPause != nil || state.isPrivacyPaused {
+            if PausePolicy.resumes(text, fromOpenMic: fromOpenMic, wakeWord: state.wakeWord) {
+                if state.isPrivacyPaused { PrivacyPause.shared.resume() } else { resumeFromUserPause() }
+                return true
+            }
+            // A paused task keeps what was said for when it resumes. With nothing to keep it for, it is turned away.
+            if activeTask != nil, !fromOpenMic {
+                enqueueSteeringNoteNow(text)
+            }
+            state.appendLog(fromOpenMic ? "Paused: did not start \"\(text.prefix(60))\"" : "Paused: kept for later")
+            if !fromOpenMic { state.showReply(PausePolicy.stillPausedReply, autoHideAfter: 4.0, speak: false) }
+            return true
+        }
+        guard !fromOpenMic, PausePolicy.isPauseCommand(text, duringTask: activeTask != nil, wakeWord: state.wakeWord) else { return false }
+        PrivacyPause.shared.pause()
+        return true
+    }
+
     private func enqueueSteeringNoteNow(_ trimmed: String) {
         allowedWebHosts.formUnion(Self.extractHosts(from: trimmed))
         allowedWebHosts.formUnion(RequestedSitePolicy.spokenNameEntries(from: trimmed))
@@ -2253,10 +2318,6 @@ public final class JarvisOrchestrator {
         StatusPillController.shared.syncNow(appState: AppState.shared)
         SoundCuePlayer.shared.play(.noted)
         AppState.shared.appendLog("Steer: \(trimmed)")
-        // A new instruction while paused means "carry on, like this".
-        if userPause != nil {
-            resumeFromUserPause()
-        }
     }
 
     public func clearSession(showConfirmation: Bool = true) {
@@ -2305,6 +2366,9 @@ public final class JarvisOrchestrator {
     }
 
     public func emergencyStop(reason: String = "Stopped.") {
+        ControlGate.shared.stop()
+        LocalWatcherManager.shared.cancelAll(silent: true)
+        LocalScheduler.shared.cancel()
         WakeAndSTTManager.shared.cancelPendingCloudSTT()
         cancelSpeculativeDraft()
         cancelWarmPerception()
@@ -2376,6 +2440,7 @@ public final class JarvisOrchestrator {
     }
 
     private func cancelActiveWork() {
+        ControlGate.shared.stop()
         clearPauseForCancellation()
         voiceHold = nil
         voiceHoldMonitor?.cancel()
@@ -2567,6 +2632,18 @@ public final class JarvisOrchestrator {
         )
     }
 
+    /// The page turned Benson away. The run ends there: no second try, no other way in.
+    private func endTaskAtServiceBoundary(taskID: UUID) {
+        guard isTaskStillCurrent(taskID) else { return }
+        let state = AppState.shared
+        state.appendLog("Stopped: the site does not allow automated access")
+        appendOrMergeAssistantMessage("Replied: \(ServiceBoundaryPolicy.reply)")
+        state.phase = .sleeping
+        WakeAndSTTManager.shared.resetTranscriptBufferForIdle()
+        SoundCuePlayer.shared.play(.confirm)
+        state.showReply(ServiceBoundaryPolicy.reply, autoHideAfter: 12)
+    }
+
     /// Ends the current command for a spending limit and says why.
     private func endTaskForSpending(_ message: String, taskID: UUID) {
         let state = AppState.shared
@@ -2612,6 +2689,8 @@ public final class JarvisOrchestrator {
         if expansionDepth == 0 {
             typedThisTask = nil
             sentThisTask = false
+            refusingHosts.removeAll()
+            handedOverSignIns.removeAll()
         }
         // Snapshot before this command can refresh it: was a conversation with Benson already under way?
         // Either Benson asked or was told to hold on within the last two minutes, or a reply that invites an
@@ -3928,6 +4007,25 @@ public final class JarvisOrchestrator {
                     sessionWebTainted = true
                 }
 
+                if !isPausedByUser {
+                    let texts = (desktop.elements + desktop.staticAnchors).map(\.title)
+                    if SafetyGate.isBrowserApp(desktop.appName), ServiceBoundaryPolicy.isRefusal(windowTitle: desktop.windowTitle, texts: texts) {
+                        endTaskAtServiceBoundary(taskID: taskID)
+                        return
+                    }
+                    if !desktop.secureFieldRects.isEmpty, SignInPolicy.isSignIn(windowTitle: desktop.windowTitle),
+                       handedOverSignIns.insert(desktop.windowTitle).inserted {
+                        handOverSignIn()
+                    }
+                }
+                // Paused while looking: what was seen is dropped, and this turn starts over after the user resumes.
+                if isPausedByUser {
+                    steeringQueue.insert(contentsOf: pendingSteer, at: 0)
+                    forceScreenshot = true
+                    turn -= 1
+                    continue
+                }
+
                 // Always reset `lastFrame` unconditionally every turn so an AX-only turn NEVER reuses a stale frame!
                 lastFrame = frame
                 if let frame, !skipDuplicateImage {
@@ -4816,11 +4914,7 @@ public final class JarvisOrchestrator {
             )
 
             if hitSecureInputBlocker {
-                state.phase = .sleeping
-                WakeAndSTTManager.shared.resetTranscriptBufferForIdle()
-                SoundCuePlayer.shared.play(.confirm)
-                state.showReply("Password field active — type it manually, then continue.", autoHideAfter: 5.5)
-                return
+                handOverSignIn()
             }
 
             // A turn the user interrupted never finishes the task: wait for Resume, then look again. The plan's
@@ -5088,16 +5182,18 @@ public final class JarvisOrchestrator {
                 state.phase = .sleeping
                 WakeAndSTTManager.shared.resetTranscriptBufferForIdle()
                 // Mark an explicit `[TASK COMPLETED]` boundary on the final assistant memo in session memory.
+                // A task that ran out of ideas is not one that got done, and nobody is told otherwise.
+                let boundary = stalledOut ? "[TASK NOT FINISHED]" : "[TASK COMPLETED]"
                 if memoIndex < sessionMessages.count, sessionMessages[memoIndex].role == .assistant,
-                   !sessionMessages[memoIndex].text.contains("[TASK COMPLETED]") {
-                    sessionMessages[memoIndex].text += " [TASK COMPLETED]"
+                   !sessionMessages[memoIndex].text.contains(boundary) {
+                    sessionMessages[memoIndex].text += " \(boundary)"
                 }
                 // Words the model wanted dropped as side talk end quietly: no chime for something Benson did nothing about.
                 let quietFinish = plan.ignore && !honorIgnore && plan.actions.isEmpty && streamExecutedCount == 0
                 if !quietFinish {
-                    SoundCuePlayer.shared.play(.done)
+                    SoundCuePlayer.shared.play(stalledOut ? .confirm : .done)
                 }
-                SkillRecorder.shared.finish(completed: true)
+                SkillRecorder.shared.finish(completed: !stalledOut)
                 if let undoSummary = ActionJournal.shared.finishTask() {
                     state.showUndoChip(summary: undoSummary, durationSeconds: 4.0)
                 }
@@ -6210,8 +6306,11 @@ public final class JarvisOrchestrator {
                         if risk.hardBlocked {
                             return ("Blocked: \(risk.reason)", nil)
                         }
-                        let approved = await SafetyGate.shared.requestVerbalConfirmation(for: risk.withTargetRect(hint.rect))
-                        guard approved else { return ("Canceled.", nil) }
+                        switch await SafetyGate.shared.requestApproval(for: risk.withTargetRect(hint.rect), op: synthetic.op) {
+                        case .approved: break
+                        case .denied: return ("Canceled.", nil)
+                        case .notRun(let why): return ("Not done: \(why).", nil)
+                        }
                     }
                     ScreenVisionEngine.shared.invalidateBufferedFrame()
                     let bgOnly = state.backgroundModeEnabled
@@ -8078,7 +8177,7 @@ public final class JarvisOrchestrator {
                     continue
                 }
 
-                if (action.op == "type_text" || action.op == "ax_set_value" || action.op == "replace_selection") && InputInjector.shared.isSecureInputActive() {
+                if JarvisOrchestrator.isInputOp(action.op) && InputInjector.shared.isSecureInputActive() {
                     hitSecureInput = true
                     haltedForPostStream = true
                     results.append("PAUSED: macOS Secure Input (password field) is active.")
@@ -8527,6 +8626,17 @@ public final class JarvisOrchestrator {
         return .empty
     }
 
+    /// Steps that click, press or type. None of them runs while a password is being typed.
+    fileprivate nonisolated static func isInputOp(_ op: String) -> Bool {
+        switch op {
+        case "click", "double_click", "right_click", "drag", "ocr_click", "press", "ax_press", "ax_set_value", "ax_menu",
+             "type_text", "replace_selection", "hotkey", "key":
+            return true
+        default:
+            return false
+        }
+    }
+
     private nonisolated static func isScreenMutatingOp(_ op: String) -> Bool {
         switch op {
         case "click", "double_click", "right_click", "ocr_click", "press", "drag", "hover", "scroll",
@@ -8640,7 +8750,7 @@ public final class JarvisOrchestrator {
                 continue
             }
 
-            if (action.op == "type_text" || action.op == "ax_set_value" || action.op == "replace_selection") && InputInjector.shared.isSecureInputActive() {
+            if Self.isInputOp(action.op) && InputInjector.shared.isSecureInputActive() {
                 log.append("PAUSED: macOS Secure Input (password field) is active.")
                 return (log, didNavOrSearch, didHover, anyActionFailed, true, roiUnchanged, lastClickPoint)
             }
@@ -8807,10 +8917,16 @@ public final class JarvisOrchestrator {
                         return (log, didNavOrSearch, didHover, true, false, roiUnchanged, lastClickPoint)
                     }
                     InputInjector.shared.setAgentActing(false)
-                    let approved = await SafetyGate.shared.requestVerbalConfirmation(for: risk.withTargetRect(rect))
-                    if !approved {
+                    switch await SafetyGate.shared.requestApproval(for: risk.withTargetRect(rect), op: action.op) {
+                    case .approved:
+                        break
+                    case .denied:
                         abortForCancellation(risk.summary)
                         return (log, didNavOrSearch, didHover, false, false, roiUnchanged, lastClickPoint)
+                    case .notRun(let why):
+                        log.append("ERR \(action.op): not executed: \(why).")
+                        stopBatch(afterIndex: idx)
+                        return (log, didNavOrSearch, didHover, true, false, roiUnchanged, lastClickPoint)
                     }
                     guard isTaskStillCurrent(taskID) else {
                         return (log, didNavOrSearch, didHover, anyActionFailed, false, roiUnchanged, lastClickPoint)
@@ -8929,10 +9045,16 @@ public final class JarvisOrchestrator {
                         return (log, didNavOrSearch, didHover, true, false, roiUnchanged, lastClickPoint)
                     }
                     InputInjector.shared.setAgentActing(false)
-                    let approved = await SafetyGate.shared.requestVerbalConfirmation(for: risk.withTargetRect(target.rect))
-                    if !approved {
+                    switch await SafetyGate.shared.requestApproval(for: risk.withTargetRect(target.rect), op: action.op) {
+                    case .approved:
+                        break
+                    case .denied:
                         abortForCancellation(risk.summary)
                         return (log, didNavOrSearch, didHover, false, false, roiUnchanged, lastClickPoint)
+                    case .notRun(let why):
+                        log.append("ERR \(action.op): not executed: \(why).")
+                        stopBatch(afterIndex: idx)
+                        return (log, didNavOrSearch, didHover, true, false, roiUnchanged, lastClickPoint)
                     }
                     guard isTaskStillCurrent(taskID) else {
                         return (log, didNavOrSearch, didHover, anyActionFailed, false, roiUnchanged, lastClickPoint)
@@ -9081,7 +9203,14 @@ public final class JarvisOrchestrator {
         coordinateSpace: ModelCoordinateSpace = .pixels,
         targetDescription: String? = nil
     ) async -> SingleExecResult {
-        await executeSingleCore(
+        guard ControlGate.shared.mayAct else { return SingleExecResult(ControlGate.refusal, failed: true) }
+        if a.op == "open_url" || a.op == "fetch_url", let host = Self.host(of: a.url ?? a.target), refusingHosts.contains(host) {
+            return SingleExecResult("not executed: \(host) refused automated access. Do not try another way in; tell the user", failed: true)
+        }
+        let mayBringAppForward = !Self.isInputOp(a.op) && a.op != "scroll" && a.op != "hover" && a.op != "wait"
+        if mayBringAppForward { ownActivationUntil = .greatestFiniteMagnitude }
+        defer { if mayBringAppForward { ownActivationUntil = ProcessInfo.processInfo.systemUptime + 2 } }
+        let result = await executeSingleCore(
             a,
             frame: frame,
             excludedApps: excludedApps,
@@ -9095,6 +9224,34 @@ public final class JarvisOrchestrator {
             coordinateSpace: coordinateSpace,
             targetDescription: targetDescription
         )
+        if a.op == "fetch_url", result.failed, ServiceBoundaryPolicy.isFetchRefusal(result.detail), let host = Self.host(of: a.url ?? a.target) {
+            refusingHosts.insert(host)
+        }
+        return result
+    }
+
+    private nonisolated static func host(of raw: String?) -> String? {
+        raw.flatMap(SafetyGate.tryNormalizeHTTPURL)?.host?.lowercased()
+    }
+
+    /// Remembers a tab Benson opened, under the address it asked for and the one the site settled on.
+    private func noteOpenedTab(_ url: String) {
+        ownedTabs.noteOpened(url)
+        guard let host = Self.host(of: url) else { return }
+        let site = host.split(separator: ".").suffix(2).joined(separator: ".")
+        Task { @MainActor [weak self] in
+            try? await Task.sleep(nanoseconds: 2_500_000_000)
+            guard let self, ControlGate.shared.mayLook, !InputInjector.shared.userActedJustNow(within: 2.5),
+                  let landed = await Self.frontPageURL(), Self.host(of: landed)?.hasSuffix(site) == true else { return }
+            self.ownedTabs.noteOpened(landed)
+        }
+    }
+
+    private nonisolated static func frontPageURL() async -> String? {
+        await Task.detached(priority: .userInitiated) {
+            guard let front = NSWorkspace.shared.frontmostApplication, SafetyGate.isBrowserApp(front.localizedName ?? "") else { return nil }
+            return AccessibilityEngine.shared.focusedPageURL(pid: front.processIdentifier)
+        }.value
     }
 
     /// Checks a step's optional `expect` text locally outside overlay dodge and agent-acting windows.
@@ -9828,9 +9985,13 @@ public final class JarvisOrchestrator {
                         return SingleExecResult("BLOCKED by security policy: \(risk.reason)", failed: true, deferredRisk: risk, deferredRect: rect, hardBlocked: true)
                     }
                     InputInjector.shared.setAgentActing(false)
-                    let approved = await SafetyGate.shared.requestVerbalConfirmation(for: risk.withTargetRect(rect))
-                    if !approved {
+                    switch await SafetyGate.shared.requestApproval(for: risk.withTargetRect(rect), op: a.op) {
+                    case .approved:
+                        break
+                    case .denied:
                         return SingleExecResult("CANCELLED by user safety gate: \(risk.summary)", deferredRisk: risk, deferredRect: rect, userCancelled: true)
+                    case .notRun(let why):
+                        return SingleExecResult("not executed: \(why).", failed: true)
                     }
                     if let taskID, !isTaskStillCurrent(taskID) {
                         return SingleExecResult("Canceled.")
@@ -9892,9 +10053,13 @@ public final class JarvisOrchestrator {
                         return SingleExecResult("BLOCKED by security policy: \(risk.reason)", failed: true, deferredRisk: risk, deferredRect: rect, hardBlocked: true)
                     }
                     InputInjector.shared.setAgentActing(false)
-                    let approved = await SafetyGate.shared.requestVerbalConfirmation(for: risk.withTargetRect(rect))
-                    if !approved {
+                    switch await SafetyGate.shared.requestApproval(for: risk.withTargetRect(rect), op: a.op) {
+                    case .approved:
+                        break
+                    case .denied:
                         return SingleExecResult("CANCELLED by user safety gate: \(risk.summary)", deferredRisk: risk, deferredRect: rect, userCancelled: true)
+                    case .notRun(let why):
+                        return SingleExecResult("not executed: \(why).", failed: true)
                     }
                     if let taskID, !isTaskStillCurrent(taskID) {
                         return SingleExecResult("Canceled.")
@@ -9989,9 +10154,13 @@ public final class JarvisOrchestrator {
                         return SingleExecResult("BLOCKED by security policy: \(risk.reason)", failed: true, deferredRisk: risk, deferredRect: nodeRect, hardBlocked: true)
                     }
                     InputInjector.shared.setAgentActing(false)
-                    let approved = await SafetyGate.shared.requestVerbalConfirmation(for: risk.withTargetRect(nodeRect))
-                    if !approved {
+                    switch await SafetyGate.shared.requestApproval(for: risk.withTargetRect(nodeRect), op: a.op) {
+                    case .approved:
+                        break
+                    case .denied:
                         return SingleExecResult("CANCELLED by user safety gate: \(risk.summary)", deferredRisk: risk, deferredRect: nodeRect, userCancelled: true)
+                    case .notRun(let why):
+                        return SingleExecResult("not executed: \(why).", failed: true)
                     }
                     if let taskID, !isTaskStillCurrent(taskID) {
                         return SingleExecResult("Canceled.")
@@ -10178,9 +10347,13 @@ public final class JarvisOrchestrator {
                         return SingleExecResult("BLOCKED by security policy: \(risk.reason)", failed: true, deferredRisk: risk, deferredRect: targetRect, hardBlocked: true)
                     }
                     InputInjector.shared.setAgentActing(false)
-                    let approved = await SafetyGate.shared.requestVerbalConfirmation(for: risk.withTargetRect(targetRect))
-                    if !approved {
+                    switch await SafetyGate.shared.requestApproval(for: risk.withTargetRect(targetRect), op: a.op) {
+                    case .approved:
+                        break
+                    case .denied:
                         return SingleExecResult("CANCELLED by user safety gate: \(risk.summary)", deferredRisk: risk, deferredRect: targetRect, userCancelled: true)
+                    case .notRun(let why):
+                        return SingleExecResult("not executed: \(why).", failed: true)
                     }
                     if let taskID, !isTaskStillCurrent(taskID) {
                         return SingleExecResult("Canceled.")
@@ -10736,6 +10909,7 @@ public final class JarvisOrchestrator {
                 // Only record newly created tabs so Undo never closes an existing focused/reused tab.
                 if r.output.hasPrefix("Opened ") {
                     ActionJournal.shared.record(.openedURL(url: url))
+                    noteOpenedTab(url)
                 }
                 if state.backgroundModeEnabled && state.enableBrowserCDP {
                     await refreshBackgroundPiPThumbnail(tabID: nil)
@@ -10795,10 +10969,15 @@ public final class JarvisOrchestrator {
         case "close_tab":
             let query = (a.target ?? a.query ?? a.url ?? a.label ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
             guard !query.isEmpty else { return SingleExecResult("missing tab query", failed: true) }
+            // On its own Benson closes only what it opened. The user's own tabs close when they name one.
+            let owned = ownedTabs
+            let named = !activeCommandIsUntrusted && OwnedTabs.command(activeUserCommand, asksToClose: query)
+            let onlyOwned: @Sendable (String) -> Bool = { owned.mayClose($0) }
             let r = await SystemToolsEngine.shared.closeBrowserTabMatching(
                 query: query,
                 allowAppleScript: state.allowShellCommands,
-                cdpPort: state.enableBrowserCDP ? state.cdpPort : nil
+                cdpPort: state.enableBrowserCDP ? state.cdpPort : nil,
+                mayClose: named ? nil : onlyOwned
             )
             return SingleExecResult(privacyOn ? PrivacyRedactor.redactText(r.output) : r.output, failed: !r.ok)
 
@@ -10915,10 +11094,18 @@ public final class JarvisOrchestrator {
             pendingTypedText = (String(trimmed.suffix(600)), Date(), bundle)
         }
         typedThisTask = pendingTypedText?.text
+        lastSend = nil
+        Task { @MainActor [weak self] in
+            if let url = await Self.frontPageURL() { self?.ownedTabs.noteEdited(url) }
+        }
     }
 
     /// Return, Cmd+Return or a Send button went after typing: the typed text is on its way.
     private func noteSendAttempt() {
+        if let sent = pendingTypedText {
+            sentLedger.note(text: sent.text, place: lastSendPlace, bundleID: sent.bundleID)
+            lastSend = (sent.bundleID, activeTaskID)
+        }
         pendingTypedText = nil
         sentThisTask = true
     }
@@ -10969,6 +11156,12 @@ public final class JarvisOrchestrator {
         return RequestedSitePolicy.textNamesSpokenSite(named, allowed: allowedWebHosts)
     }
 
+    private nonisolated static func closesFrontTab(_ action: ActionStep) -> Bool {
+        guard action.op == "key" || action.op == "hotkey" else { return false }
+        let keys = InputInjector.parseChordTokens(action.keys ?? action.key.map { [$0] } ?? []).map { $0.lowercased() }
+        return keys.contains("w") && !Set(keys).isDisjoint(with: ["cmd", "command", "meta", "⌘"])
+    }
+
     /// Everything SafetyGate needs to judge a send or a link for this step. The window title is only read when
     /// the step could be a send and something was typed, so ordinary steps pay nothing for it.
     private func outboundSafetyContext(for action: ActionStep, frontPID: pid_t) async -> SafetyOutboundContext {
@@ -10978,6 +11171,10 @@ public final class JarvisOrchestrator {
             guardUnrequestedLinks: state.guardUnrequestedLinks,
             searchResultURLs: action.op == "open_url" ? searchResultURLKeys : []
         )
+        if !activeCommandIsUntrusted {
+            if !isDoingSkillSteps { context.userCommand = activeUserCommand }
+            context.draftOnly = OutwardActionPolicy.isDraftOnly(utterances: recentUserUtterances.filter { $0.at >= taskStartedAt.addingTimeInterval(-1) }.map(\.text))
+        }
         // Typing into a terminal: its title names the program in front (a shell, or an AI agent such as
         // Gemini CLI), and the user's own words to a terminal they asked for need no confirmation.
         if ["type_text", "replace_selection", "ax_set_value"].contains(action.op),
@@ -11006,6 +11203,19 @@ public final class JarvisOrchestrator {
                 context.pageHost = BrowserPageAgent.shared.currentPageHost() ?? ""
             }
         }
+        if Self.closesFrontTab(action), SafetyGate.isBrowserApp(front?.localizedName ?? "") {
+            let asked = !activeCommandIsUntrusted && OwnedTabs.commandAsksToCloseFront(activeUserCommand)
+            if !asked {
+                context.mayCloseFrontTab = await Self.frontPageURL().map(ownedTabs.mayClose) ?? false
+            }
+        }
+        if pendingTypedText == nil, SafetyGate.isSendKeyAction(action), let last = lastSend,
+           last.taskID == activeTaskID, last.bundleID == front?.bundleIdentifier {
+            // The message is still in the box when the send did not take: then it may be sent. Otherwise it went.
+            context.windowTitle = await Self.focusedWindowHintOffMain(for: frontPID)?.title ?? ""
+            let left = await Task.detached(priority: .high) { AccessibilityEngine.shared.focusedTextInputState()?.value }.value
+            context.nothingNewToSend = left?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ?? false
+        }
         guard let typed = pendingTypedText else { return context }
         let frontBundle = front?.bundleIdentifier ?? ""
         guard Date().timeIntervalSince(typed.at) < Self.pendingTypedTextLifetime, typed.bundleID == frontBundle else {
@@ -11016,6 +11226,8 @@ public final class JarvisOrchestrator {
         if context.windowTitle.isEmpty {
             context.windowTitle = await Self.focusedWindowHintOffMain(for: frontPID)?.title ?? ""
         }
+        lastSendPlace = context.windowTitle
+        context.alreadySent = sentLedger.alreadySent(text: typed.text, place: context.windowTitle, bundleID: typed.bundleID)
         let appName = front?.localizedName ?? ""
         let pageHost = SafetyGate.isBrowserApp(appName) ? (BrowserPageAgent.shared.currentPageHost() ?? "") : ""
         context.pageHost = pageHost
@@ -13942,6 +14154,7 @@ extension JarvisOrchestrator {
     func playSkillInTests(_ skill: BensonSkill) async -> String {
         guard activeTask == nil else { return "busy" }
         activeTaskID = UUID()
+        ControlGate.shared.openForNewWork()
         return await runSavedSkill(skill, originalCommand: skill.name, taskID: activeTaskID, canHandOver: false)
     }
 
@@ -13959,12 +14172,19 @@ extension JarvisOrchestrator {
         return resumed
     }
 
+    /// A password is being typed: Benson stops looking, listening and acting until the user hands back.
+    private func handOverSignIn() {
+        SoundCuePlayer.shared.play(.confirm)
+        PrivacyPause.shared.pause(.signIn)
+        AppState.shared.showReply(PausePolicy.signInReply, autoHideAfter: 12, speak: false)
+    }
+
     /// A password or another private text: the user types it and says "continue".
     func skillWaitForPrivateTyping(taskID: UUID) async -> Bool {
         guard isTaskStillCurrent(taskID) else { return false }
         pauseForUserTakeover()
         SoundCuePlayer.shared.play(.confirm)
-        AppState.shared.showReply("Type the private part yourself, then say \u{201C}continue\u{201D}.", autoHideAfter: 20)
+        AppState.shared.showReply("Type the private part yourself, then press Resume or say \u{201C}\(AppState.shared.wakeWord), continue\u{201D}.", autoHideAfter: 20)
         let resumed = await skillWaitForResume(taskID: taskID)
         AppState.shared.dismissReply()
         return resumed

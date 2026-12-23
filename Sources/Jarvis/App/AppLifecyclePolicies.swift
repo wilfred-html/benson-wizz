@@ -87,7 +87,9 @@ public enum ScreenCaptureResidency {
         case stopNow
     }
 
-    public static func decide(isSessionAwake: Bool, phase: JarvisPhase, hasRunningTask: Bool) -> Decision {
+    /// - Dormant or paused: a pause stops the stream whatever else is going on.
+    public static func decide(isSessionAwake: Bool, phase: JarvisPhase, hasRunningTask: Bool, isPaused: Bool = false) -> Decision {
+        if isPaused { return .stopNow }
         if hasRunningTask { return .run }
         switch phase {
         case .listening, .thinking, .acting, .confirming:

@@ -260,6 +260,7 @@ public enum LocalClickLayer {
         config.showsCursor = false
         config.scalesToFit = true
         config.colorSpaceName = CGColorSpace.sRGB
+        guard ControlGate.shared.mayLook else { throw ScreenVisionEngine.VisionError.paused }
         let image = try await SCScreenshotManager.captureImage(contentFilter: filter, configuration: config)
         return (image, display.frame)
     }

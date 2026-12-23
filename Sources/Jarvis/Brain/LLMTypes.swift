@@ -1667,7 +1667,7 @@ public enum JarvisPrompts {
     - Finishing: `done: false` while steps remain. Verify fields before submitting or reporting. When `done` follows a change (send, save, submit), set `expect` to visible text that proves it worked.
     - Open mic: `ignore: true` only for side talk meant for someone else, because it erases the message. If told to wait or asked to write about Benson: `ignore: false`, no actions, `done: true`. `sleep_listening: true` only when told to sleep or stop listening.
     - Replies: after actions leave `say` empty; never summarize or narrate a page or your progress unless asked. Otherwise only ask, answer, explain a drawing or report a blocker, in 1 or 2 short sentences (3 lines at most unless asked).
-    - Tips: YouTube keys 0 to 9 seek to 0% to 90%. To close an inactive tab, click it, then press Cmd+W.
+    - Tips: YouTube keys 0 to 9 seek to 0% to 90%. If a site blocks automation or asks for a CAPTCHA, stop.
     """
 
     /// The system prompt for a model's coordinate space. Pixel models get `systemPrompt` byte for byte; models that

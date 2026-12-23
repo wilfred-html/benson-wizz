@@ -22,6 +22,8 @@ public struct SafetyRisk: Sendable, Equatable {
     /// True for prompt-injection guards (anything asked for after untrusted web or message content was on
     /// screen). These are asked even when "Confirm Before Risky Actions" is off.
     public let ignoresGlobalToggle: Bool
+    /// True when the step must not run and there is nothing to ask: it is dropped with `reason` and the task goes on.
+    public let dropsStep: Bool
 
     public init(
         reason: String,
@@ -32,7 +34,8 @@ public struct SafetyRisk: Sendable, Equatable {
         canAlwaysAllow: Bool = false,
         fullPayload: String? = nil,
         autoProceedSeconds: Double? = nil,
-        ignoresGlobalToggle: Bool = false
+        ignoresGlobalToggle: Bool = false,
+        dropsStep: Bool = false
     ) {
         self.reason = reason
         self.summary = summary
@@ -43,6 +46,7 @@ public struct SafetyRisk: Sendable, Equatable {
         self.fullPayload = fullPayload
         self.autoProceedSeconds = hardBlocked ? nil : autoProceedSeconds
         self.ignoresGlobalToggle = ignoresGlobalToggle
+        self.dropsStep = dropsStep
     }
 
     public func withTargetRect(_ rect: CGRect?) -> SafetyRisk {
@@ -55,8 +59,13 @@ public struct SafetyRisk: Sendable, Equatable {
             canAlwaysAllow: canAlwaysAllow,
             fullPayload: fullPayload,
             autoProceedSeconds: autoProceedSeconds,
-            ignoresGlobalToggle: ignoresGlobalToggle
+            ignoresGlobalToggle: ignoresGlobalToggle,
+            dropsStep: dropsStep
         )
+    }
+
+    static func drop(_ step: String, because reason: String) -> SafetyRisk {
+        SafetyRisk(reason: reason, summary: step, preview: step, ignoresGlobalToggle: true, dropsStep: true)
     }
 }
 
@@ -82,6 +91,16 @@ public struct SafetyOutboundContext: Sendable, Equatable {
     public var destinationRequested: Bool
     /// Host of the page in front, when the browser extension knows it (empty otherwise).
     public var pageHost: String
+    /// The user's current command, empty when it did not come from them.
+    public var userCommand = ""
+    /// The user asked for a draft, or was not sure: nothing goes out.
+    public var draftOnly = false
+    /// These words already went to this conversation a moment ago.
+    public var alreadySent = false
+    /// A message just went out of this app and nothing was typed since.
+    public var nothingNewToSend = false
+    /// The tab in front is one Benson opened, or the user asked to close it.
+    public var mayCloseFrontTab = true
 
     public init(
         recentTypedText: String = "",
@@ -110,13 +129,19 @@ public struct SafetyOutboundContext: Sendable, Equatable {
     /// True when sending `recentTypedText` here is plainly the user's own send (see `OutboundSendPolicy`).
     public func isUserRequestedSend(app: String) -> Bool {
         let typed = recentTypedText.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !typed.isEmpty else { return false }
+        guard !typed.isEmpty, !draftOnly, !alreadySent else { return false }
+        let toAssistant = OutboundSendPolicy.isAssistantDestination(app: app, windowTitle: windowTitle, pageHost: pageHost)
+        // A message to a person also has to be in the conversation the user named.
+        if !toAssistant, SafetyGate.isMessagingContext(app: app, windowTitle: windowTitle),
+           !OutwardActionPolicy.windowNamesRecipient(windowTitle, dictated: userDictation) {
+            return false
+        }
         return OutboundSendPolicy.isUserRequestedSend(
             typedText: typed,
             userDictation: userDictation,
             userAskedToSend: userAskedToSend,
             destinationRequested: destinationRequested,
-            toAssistant: OutboundSendPolicy.isAssistantDestination(app: app, windowTitle: windowTitle, pageHost: pageHost)
+            toAssistant: toAssistant
         )
     }
 }
@@ -686,6 +711,27 @@ public final class SafetyGate {
                     )
                 }
             }
+            if hasCmd, keyList.contains("w"), isBrowserApp(effectiveApp), !outbound.mayCloseFrontTab {
+                return .drop("Close tab", because: "this tab was open before Benson started or may hold a draft, so it stays open. Close only tabs you opened, with close_tab")
+            }
+            let isMailSend = hasCmd && hasShift && keyList.contains("d") && keyList.count == 3
+                && ["mail", "microsoft outlook", "outlook"].contains(appLow)
+            if (isMailSend || isSendKeyCombo(keyList)), isMessagingContext(app: effectiveApp, windowTitle: outbound.windowTitle) {
+                if outbound.draftOnly, isMailSend || !outbound.recentTypedText.isEmpty {
+                    return .drop("Send", because: draftOnlyReason)
+                }
+                if outbound.nothingNewToSend {
+                    return .drop("Send again", because: "the message was already sent and nothing was typed since. Check the conversation instead of sending again")
+                }
+                if isMailSend {
+                    return SafetyRisk(
+                        reason: "Sends this email. Confirm before sending.",
+                        summary: "Send in \(effectiveApp)\(outbound.windowTitle.isEmpty ? "" : ": \(outbound.windowTitle.prefix(44))")",
+                        preview: String((outbound.recentTypedText.isEmpty ? outbound.windowTitle : outbound.recentTypedText).prefix(280)),
+                        ignoresGlobalToggle: outbound.confirmSends || webTainted
+                    )
+                }
+            }
             // Return or Cmd+Return after typing in a chat or mail app sends the message: show who and what,
             // requiring explicit confirmation when web-tainted or a short countdown when untainted.
             if (outbound.confirmSends || webTainted),
@@ -873,6 +919,23 @@ public final class SafetyGate {
                 .filter { !$0.isEmpty }
             for rawCandidate in candidates {
                 let low = stripFormatCharacters(rawCandidate).lowercased()
+                if OutwardActionPolicy.isHumanCheck(low) {
+                    return .drop("Click \"\(rawCandidate.prefix(40))\"", because: "this check is for a person. Stop and tell the user to do it")
+                }
+                let outwardVerb = OutwardActionPolicy.verb(forButton: low)
+                if outbound.draftOnly, outwardVerb != nil || isPlainSendButton(low) || isFormSubmitButton(low, windowTitle: outbound.windowTitle) {
+                    return .drop("Click \"\(rawCandidate.prefix(40))\"", because: draftOnlyReason)
+                }
+                if let outwardVerb, !(outwardVerb == "post" && outbound.isUserRequestedSend(app: effectiveApp)),
+                   webTainted || !OutwardActionPolicy.commandAsks(for: outwardVerb, in: outbound.userCommand) {
+                    let place = outbound.pageHost.isEmpty ? effectiveDisplayApp : outbound.pageHost
+                    return SafetyRisk(
+                        reason: "Other people will see this. Check it before it goes out.",
+                        summary: "Click \"\(rawCandidate.prefix(40))\"\(place.isEmpty ? "" : " on \(place)")",
+                        preview: outbound.recentTypedText.isEmpty ? rawCandidate : String(outbound.recentTypedText.prefix(280)),
+                        ignoresGlobalToggle: true
+                    )
+                }
                 let matchedUnambiguous = unambiguousDangerousUIPhrases.contains { containsWholePhrase($0, in: low) }
                 let matchedShortButton = rawCandidate.count <= 36
                     && shortButtonDangerousWords.contains { containsWholePhrase($0, in: low) }
@@ -1232,6 +1295,8 @@ public final class SafetyGate {
         return !["search", "log in", "login", "sign in"].contains { containsWholePhrase($0, in: title) }
     }
 
+    nonisolated static let draftOnlyReason = "the user asked for a draft and has not said to send it. Leave it as a draft, show them who it goes to and what it says, and stop"
+
     private nonisolated static func sendRiskIfMessaging(
         app: String,
         outbound: SafetyOutboundContext,
@@ -1244,7 +1309,9 @@ public final class SafetyGate {
         if outbound.isUserRequestedSend(app: app) { return nil }
         let title = outbound.windowTitle.trimmingCharacters(in: .whitespacesAndNewlines)
         let place = title.isEmpty ? app : "\(app): \(title.prefix(44))"
-        let reason = webTainted
+        let reason = outbound.alreadySent
+            ? "This was already sent here a few minutes ago. Send it again?"
+            : webTainted
             ? "Sending this message after viewing web or message content requires explicit confirmation."
             : "Sends this message. Confirm before sending."
         return SafetyRisk(
@@ -1763,10 +1830,53 @@ public final class SafetyGate {
         return confirmationsEnabled || risk.ignoresGlobalToggle
     }
 
+    /// Why the card on screen was withdrawn, when it was not the user who answered it.
+    private var withdrawnReason: String?
+    private var pendingScope = ApprovalTarget.Scope.none
+
+    /// Takes the card away without an answer: what it asked about is no longer there. The step does not run.
+    public func invalidatePendingConfirmation(_ reason: String, onlyOnScreen: Bool = false) {
+        guard confirmationContinuation != nil, !onlyOnScreen || pendingScope != .none else { return }
+        withdrawnReason = reason
+        resolveConfirmation(approved: false)
+    }
+
+    /// Asks about one step (`op`) and makes the answer count only for what was on screen when the card opened. If the
+    /// app, window, control, text or displays changed by the time the user says yes, the step does not run.
+    public func requestApproval(for risk: SafetyRisk, op: String) async -> ApprovalOutcome {
+        if risk.hardBlocked { return .denied }
+        if risk.dropsStep {
+            AppState.shared.appendLog(Self.eventLogLine("dropped", risk: risk))
+            return .notRun(risk.reason)
+        }
+        guard Self.shouldAsk(for: risk, confirmationsEnabled: AppState.shared.requireVoiceConfirmation), !isAlwaysAllowed(risk) else {
+            return .approved
+        }
+        let scope = ApprovalTarget.scope(forOp: op)
+        let asked = await ApprovalTarget.read(scope: scope, rect: risk.targetRect)
+        guard ControlGate.shared.mayAct else { return .notRun("Benson was paused") }
+        withdrawnReason = nil
+        pendingScope = scope
+        let approved = await requestVerbalConfirmation(for: risk)
+        pendingScope = .none
+        if let why = withdrawnReason {
+            withdrawnReason = nil
+            AppState.shared.appendLog("SafetyGate: card withdrawn, \(why)")
+            return .notRun("\(why) before the user answered. Look again and ask again if it is still needed")
+        }
+        guard approved else { return .denied }
+        let now = await ApprovalTarget.read(scope: scope, rect: risk.targetRect)
+        if let why = ApprovalTarget.change(from: asked, to: now, scope: scope) {
+            AppState.shared.appendLog("SafetyGate: approval not used, \(why)")
+            return .notRun("\(why) after the user was asked. Look again and ask again if it is still needed")
+        }
+        return .approved
+    }
+
     /// Pauses hands-free and waits for "allow" or "deny", said or clicked.
     /// `spokenPrompt` replaces the card's question when it should be said differently.
     public func requestVerbalConfirmation(for risk: SafetyRisk, spokenPrompt: String? = nil) async -> Bool {
-        if risk.hardBlocked { return false }
+        if risk.hardBlocked || risk.dropsStep { return false }
         let state = AppState.shared
         // "Confirm Before Risky Actions" off skips ordinary confirmations, but never a prompt-injection guard.
         guard Self.shouldAsk(for: risk, confirmationsEnabled: state.requireVoiceConfirmation) else { return true }

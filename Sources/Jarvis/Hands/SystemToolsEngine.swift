@@ -1001,16 +1001,18 @@ public actor SystemToolsEngine {
     public func closeBrowserTabMatching(
         query: String,
         allowAppleScript: Bool = true,
-        cdpPort: Int? = nil
+        cdpPort: Int? = nil,
+        mayClose: (@Sendable (String) -> Bool)? = nil
     ) async -> ToolExecResult {
         let q = query.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !q.isEmpty else { return ToolExecResult(ok: false, output: "Missing tab query to close") }
+        func allowed(_ url: String) -> Bool { mayClose?(url) ?? true }
         let qLow = q.lowercased()
         let browser = Self.preferredBrowserName()
 
         if let port = cdpPort {
             let safePort = Self.clampedPort(port)
-            let tabs = await listCDPTabs(port: safePort)
+            let tabs = await listCDPTabs(port: safePort).filter { allowed($0.url) }
             if let match = tabs.first(where: { Self.tabURLMatchesHost($0.url, targetHost: qLow) })
                 ?? tabs.first(where: { $0.title.lowercased().contains(qLow) || $0.url.lowercased().contains(qLow) }),
                Self.isValidCDPTabID(match.id),
@@ -1024,7 +1026,7 @@ public actor SystemToolsEngine {
             }
         }
 
-        if q.contains(".") {
+        if q.contains("."), mayClose == nil {
             let res = await closeBrowserTab(matchingURL: q, allowAppleScript: allowAppleScript, cdpPort: cdpPort)
             if res.ok { return res }
         }
@@ -1037,7 +1039,7 @@ public actor SystemToolsEngine {
         }
         for (wZero, tabs) in snap.windows.enumerated() {
             for tZero in stride(from: tabs.count - 1, through: 0, by: -1)
-            where !SensitiveSiteGuard.shared.isHiddenSite(url: tabs[tZero]) {
+            where !SensitiveSiteGuard.shared.isHiddenSite(url: tabs[tZero]) && allowed(tabs[tZero]) {
                 if Self.tabURLMatchesHost(tabs[tZero], targetHost: qLow) || tabs[tZero].lowercased().contains(qLow) {
                     let closed = await PrecompiledBrowserAppleScriptRunner.shared.closeTab(
                         browser: browser,
@@ -1051,7 +1053,9 @@ public actor SystemToolsEngine {
                 }
             }
         }
-        return ToolExecResult(ok: false, output: "No open tab matching \"\(q.prefix(60))\" found in \(browser).")
+        return ToolExecResult(ok: false, output: mayClose == nil
+            ? "No open tab matching \"\(q.prefix(60))\" found in \(browser)."
+            : "Left open: no tab matching \"\(q.prefix(60))\" that Benson opened itself and did not type into. The user's own tabs stay open unless they name one to close.")
     }
 
     /// Closes an open browser tab matching a website's exact domain (CDP fast-path or timeout-bounded AppleScript).
@@ -1444,7 +1448,8 @@ public actor SystemToolsEngine {
         timeoutSeconds: Double,
         sanitizedEnvironment: Bool = false
     ) async -> ToolExecResult {
-        await withCheckedContinuation { cont in
+        guard let ticket = ControlGate.shared.begin() else { return ToolExecResult(ok: false, output: ControlGate.refusal) }
+        return await withCheckedContinuation { cont in
             DispatchQueue.global(qos: .userInitiated).async {
                 let proc = Process()
                 proc.executableURL = URL(fileURLWithPath: executable)
@@ -1500,12 +1505,17 @@ public actor SystemToolsEngine {
                 }
 
                 let deadline = DispatchTime.now() + timeoutSeconds
-                if sema.wait(timeout: deadline) == .timedOut {
+                var ended = false
+                while !ended, DispatchTime.now() < deadline, ControlGate.shared.isValid(ticket) {
+                    ended = sema.wait(timeout: min(deadline, .now() + 0.05)) == .success
+                }
+                if !ended {
+                    let stopped = !ControlGate.shared.isValid(ticket)
                     proc.terminate()
                     _ = sema.wait(timeout: .now() + 0.5)
                     outPipe.fileHandleForReading.readabilityHandler = nil
                     errPipe.fileHandleForReading.readabilityHandler = nil
-                    cont.resume(returning: ToolExecResult(ok: false, output: "Timed out after \(Int(timeoutSeconds))s"))
+                    cont.resume(returning: ToolExecResult(ok: false, output: stopped ? ControlGate.refusal : "Timed out after \(Int(timeoutSeconds))s"))
                     return
                 }
 

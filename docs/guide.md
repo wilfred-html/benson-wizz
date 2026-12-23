@@ -71,7 +71,8 @@ After each command Benson keeps listening for follow-ups for about a minute, so 
 | To do this | Do this |
 |---|---|
 | Stop Benson right now | Press **Esc twice**, press **Option + Esc** (Mac), **Alt + Esc** (Windows) or **Ctrl + Esc** (Linux), or say **"stop"**. On Linux under Wayland, use the Stop button or `benson --stop` |
-| Pause and take over yourself | Move your mouse (on Linux, X11 only). Benson pauses with a Resume button; click it or say "continue" to carry on |
+| Pause and take over yourself | Move your mouse (on Linux, X11 only), or on a Mac switch to another app. Benson pauses with a Resume button; click it, type "continue" or say "Benson, continue" to carry on |
+| Pause everything (Mac) | Press **Control + Option + P** or say "Benson, privacy mode". Benson stops looking, listening and acting until you press Resume or the shortcut again. It does the same by itself when a password is being typed |
 | Approve or refuse a risky action | Click the card or say "confirm" or "cancel". On a Mac you can also press **Control + Option + Return** or **Control + Option + Esc** |
 | Undo what it just did | Say **"undo that"** or click the Undo chip |
 | End open mic early | Say **"sleep"** or click the microphone on the bar |
