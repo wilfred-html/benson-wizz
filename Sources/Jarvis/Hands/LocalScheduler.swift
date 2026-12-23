@@ -300,6 +300,8 @@ public final class LocalScheduler {
     }
 
     private func fireDueItems(now: Date) {
+        // What comes due during a pause waits for it to end.
+        guard !AppState.shared.isPrivacyPaused else { return }
         let dueEntries = pending.values
             .filter { now >= $0.item.fireAt }
             .sorted { $0.item.fireAt < $1.item.fireAt }
@@ -331,10 +333,11 @@ public final class LocalScheduler {
                 let nextFireAt = self.pending.values.map(\.item.fireAt).min()
                     ?? Date().addingTimeInterval(Self.maxPollChunkSeconds)
                 let remaining = nextFireAt.timeIntervalSince(Date())
-                if remaining <= 0 {
+                let isHeld = AppState.shared.isPrivacyPaused
+                if remaining <= 0, !isHeld {
                     continue
                 }
-                let chunk = min(remaining, Self.maxPollChunkSeconds)
+                let chunk = isHeld ? 1 : min(remaining, Self.maxPollChunkSeconds)
                 try? await Task.sleep(nanoseconds: UInt64(max(0.05, chunk) * 1_000_000_000))
             }
             if !Task.isCancelled, let self, self.pending.isEmpty {

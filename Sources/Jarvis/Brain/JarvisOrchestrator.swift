@@ -2367,8 +2367,8 @@ public final class JarvisOrchestrator {
 
     public func emergencyStop(reason: String = "Stopped.") {
         ControlGate.shared.stop()
+        // A watcher may act on its own a moment later. Reminders only speak up when they are due, so they stay.
         LocalWatcherManager.shared.cancelAll(silent: true)
-        LocalScheduler.shared.cancel()
         WakeAndSTTManager.shared.cancelPendingCloudSTT()
         cancelSpeculativeDraft()
         cancelWarmPerception()
@@ -2440,7 +2440,8 @@ public final class JarvisOrchestrator {
     }
 
     private func cancelActiveWork() {
-        ControlGate.shared.stop()
+        // With no task to end, a scroll that began while this command was being spoken belongs to it and goes on.
+        if activeTask != nil || !runningPipelines.isEmpty { ControlGate.shared.stop() }
         clearPauseForCancellation()
         voiceHold = nil
         voiceHoldMonitor?.cancel()

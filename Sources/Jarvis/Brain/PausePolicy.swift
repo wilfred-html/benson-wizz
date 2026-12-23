@@ -101,7 +101,7 @@ public enum PausePolicy {
     }
 
     private static let pausePhrases: Set<String> = [
-        "pause yourself", "pause listening", "stop listening and looking", "stop watching", "stop watching me",
+        "pause yourself", "pause listening", "stop listening and looking", "stop watching me",
         "stop looking", "stop looking at my screen", "stop watching my screen", "privacy mode", "private mode",
         "go private", "go into privacy mode", "turn on privacy mode", "take a break"
     ]
