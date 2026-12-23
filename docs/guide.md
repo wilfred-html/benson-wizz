@@ -64,7 +64,7 @@ Say the wake word once, then keep talking naturally. You can choose "Benson" or 
 
 Prefer typing? Press **Option + Space** on a Mac, **Alt + Space** on Windows or **Ctrl + Shift + Space** on Linux for a silent command bar at the top of the screen.
 
-After each command Benson keeps listening for follow-ups for about a minute, so you do not have to repeat the wake word. The microphone on the bar shows when that is on. Click it to end it early.
+After each command Benson keeps listening for follow-ups for about a minute. With **Voice ID** on (Settings, Voice), your own voice needs no wake word there, and other people and videos are ignored. Without it, start each follow-up with "Benson", because Benson cannot tell who is talking. Anyone can say "stop". The microphone on the bar shows when Benson is listening for follow-ups; click it to end that early.
 
 ## How to stop it
 

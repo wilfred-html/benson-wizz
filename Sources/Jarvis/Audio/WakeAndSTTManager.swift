@@ -3134,7 +3134,8 @@ public final class WakeAndSTTManager {
         // so warmup overlaps cleanly BEFORE Smart Turn (200 ms) commits!
         let endpointCfg = VoiceLexicon.active.endpoint
         let engineCfg = usingEarlybird ? endpointCfg.earlybird : endpointCfg.apple
-        if mayAct, !isSteeringCapture && !isLiveDictating && !isLiveScrollingPure && !hasFiredPerceptionWarmup && !isTrailing,
+        if mayAct, !requiresVerificationBeforeLiveActions,
+           !isSteeringCapture && !isLiveDictating && !isLiveScrollingPure && !hasFiredPerceptionWarmup && !isTrailing,
            silenceMs >= endpointCfg.perceptionWarmupMs, sinceTextMs >= 80,
            wordCount >= 2,
            !Self.looksLikeThirdPersonOrHypothetical(latestCommandText) {
@@ -3151,9 +3152,8 @@ public final class WakeAndSTTManager {
         // 2. Skydive-style Draft-and-Cancel. Without the voice pack the live transcript is final, so the draft
         // starts on it directly. Otherwise the draft starts on the final pass's text.
         let fromOpenNow = !capturedViaWakeWord && !capturedViaManualTrigger && AppState.shared.isSessionAwake
-        let isSideChatterDraft = fromOpenNow && OpenMicAddressee.assess(latestCommandText) == .sideChatter
         let draftEligible = mayAct && !isSteeringCapture && !isLiveDictating && !isLiveScrollingPure && liveScrolledStepCount == 0
-            && !hasFiredSpeculativeDraft && !isTrailing && !isSideChatterDraft
+            && !hasFiredSpeculativeDraft && !isTrailing && !requiresVerificationBeforeLiveActions
             && silenceMs >= engineCfg.speculativeDraftMs && sinceTextMs >= 100
             && wordCount >= 4
             && !Self.looksLikeThirdPersonOrHypothetical(latestCommandText)
@@ -3406,11 +3406,10 @@ public final class WakeAndSTTManager {
         pendingBareWakeText = nil
     }
 
-    /// Voice ID is enrolled and this capture never used the wake word, a hotkey or push-to-talk:
-    /// nothing may act on it until the speaker has been verified at commit.
+    /// This capture never used the wake word, a hotkey or push-to-talk: nothing happens on it, and nothing about it is
+    /// sent anywhere, until `OwnerVoiceGate` has let it through at commit.
     private var requiresVerificationBeforeLiveActions: Bool {
-        SpeakerVerifierController.shared.isReadyForVerification
-            && !capturedViaWakeWord && !capturedViaManualTrigger && !capturedViaPushToTalk
+        !capturedViaWakeWord && !capturedViaManualTrigger && !capturedViaPushToTalk
     }
 
     // MARK: - Something is playing
@@ -3716,15 +3715,15 @@ public final class WakeAndSTTManager {
                 self.watchHeldSpeechForWakeWord()
                 return
             }
-            if SpeakerVerifierController.shared.isReadyForVerification, !voiceIDAudio.isEmpty,
-               SpeakerVerifierController.shouldEnforceOpenMic(
-                clipSeconds: Double(voiceIDAudio.count) / 16_000, isPTT: false, isManual: false, isStop: false
-               ) {
-                let check = await SpeakerVerifierController.shared.verify(
-                    pcm16k: voiceIDAudio, deviceID: SpeakerVerifierController.currentDefaultInputDeviceUID()
-                )
-                guard check.accepted, !Task.isCancelled, self.activeCloudRefineID == refineID else { return }
+            // Said without the name while something plays: only the owner's own voice counts.
+            guard SpeakerVerifierController.shared.isReadyForVerification, !voiceIDAudio.isEmpty else {
+                self.logHeldSpeech()
+                return
             }
+            let check = await SpeakerVerifierController.shared.verify(
+                pcm16k: voiceIDAudio, deviceID: SpeakerVerifierController.currentDefaultInputDeviceUID()
+            )
+            guard OwnerVoiceGate.Speaker.from(check) == .owner, !Task.isCancelled, self.activeCloudRefineID == refineID else { return }
             self.requestBox.markCommandCommitted()
             self.beginRecognitionSession()
             self.resetOpenSessionIdleTimer()
@@ -3829,6 +3828,10 @@ public final class WakeAndSTTManager {
         return confirmWords.contains(said) && !["go ahead", "approved"].contains(said)
     }
 
+    private func explainIgnoredApproval() {
+        AppState.shared.appendLog("Heard a yes without the name, so nothing was approved. Click Allow, or say \"\(AppState.shared.wakeWord), allow\".")
+    }
+
     // MARK: - Live Transcript Handling
 
     private func handleTranscript(_ fullText: String, isFinal: Bool) {
@@ -3886,6 +3889,9 @@ public final class WakeAndSTTManager {
             if answer == true,
                !isHeldForMedia || Self.approvesWhileMediaPlays(splitAtUtterance(fullText).words, wakeWord: appState.wakeWord) {
                 lastProcessedTranscriptLength = lower.count
+                let saidName = Self.extractAfterWakeWord(
+                    in: splitAtUtterance(fullText).words, wakeWord: appState.wakeWord, requireDirectAddress: true
+                ) != nil
                 // With Voice ID enrolled, a spoken approval is only accepted from the enrolled voice,
                 // however short it is. A clip too short to verify must be repeated or clicked.
                 if SpeakerVerifierController.shared.isReadyForVerification {
@@ -3903,8 +3909,12 @@ public final class WakeAndSTTManager {
                         }
                         self.confirmationVerifyTask = nil
                         switch check {
-                        case .accepted, .unavailable:
+                        case .accepted:
                             self.onConfirmationDecision?(true)
+                        case .unavailable where saidName:
+                            self.onConfirmationDecision?(true)
+                        case .unavailable:
+                            self.explainIgnoredApproval()
                         case .rejected(let score):
                             AppState.shared.appendLog("Speaker ID rejected confirmation (score=\(String(format: "%.2f", score)))")
                             self.requestBox.markConfirmationStart()
@@ -3915,7 +3925,11 @@ public final class WakeAndSTTManager {
                     beginRecognitionSession()
                     return
                 }
-                onConfirmationDecision?(true)
+                if OwnerVoiceGate.approves(speaker: .unknown, saidName: saidName) {
+                    onConfirmationDecision?(true)
+                } else {
+                    explainIgnoredApproval()
+                }
                 beginRecognitionSession()
                 return
             }
@@ -4096,7 +4110,7 @@ public final class WakeAndSTTManager {
                 let effectiveFinal = isFinal && (!usingModernAnalyzer || hasSentEndAudioFlush)
 
                 // Option 1: Skydive-style live streaming dictation ("type in the chat what's up guys" types AS you speak!)
-                if mayAct && !isSteeringCapture && !liveDictationDeclined {
+                if mayAct && !requiresVerificationBeforeLiveActions && !isSteeringCapture && !liveDictationDeclined {
                     processLiveDictationPartial(cmd, isFinal: effectiveFinal)
                 }
 
@@ -4734,20 +4748,31 @@ public final class WakeAndSTTManager {
     private func awaitSpeakerAcceptance(
         _ task: Task<(accepted: Bool, score: Float?), Never>?,
         finalText: String,
-        wakeWord: String
+        wakeWord: String,
+        fromOpenSession: Bool
     ) async -> Bool {
-        guard let task else { return true }
-        if Self.isExplicitStopIntent(finalText, wakeWord: wakeWord) {
-            task.cancel()
-            return true
-        }
-        let check = await task.value
+        let isStop = Self.isExplicitStopIntent(finalText, wakeWord: wakeWord)
+        if isStop { task?.cancel() }
+        let check = await (isStop ? nil : task)?.value
         guard !Task.isCancelled else { return false }
-        if !check.accepted {
-            AppState.shared.appendLog("Speaker ID rejected (score=\(String(format: "%.2f", check.score ?? 0)))")
-            return false
-        }
-        return true
+        return passesVoiceGate(finalText, speaker: .from(check), fromOpenSession: fromOpenSession, isStop: isStop)
+    }
+
+    /// Asks `OwnerVoiceGate` about a finished utterance and says in the log why one was ignored.
+    private func passesVoiceGate(
+        _ text: String, speaker: OwnerVoiceGate.Speaker, fromOpenSession: Bool, isStop: Bool
+    ) -> Bool {
+        let decision = OwnerVoiceGate.decide(
+            text,
+            speaker: speaker,
+            address: fromOpenSession ? .openMic : .name,
+            moment: JarvisOrchestrator.shared.hasRunningTask ? .working : (ShortAnswerWindow.isOpenNow ? .answering : .idle),
+            isStop: isStop,
+            secondsSinceOwnCommand: lastOwnCommandHandedOffAt > 0 ? CFAbsoluteTimeGetCurrent() - lastOwnCommandHandedOffAt : nil
+        )
+        guard case .ignore(let why) = decision else { return true }
+        AppState.shared.appendLog("Ignored: \(why)")
+        return false
     }
 
     private func commitCommand() {
@@ -4905,9 +4930,10 @@ public final class WakeAndSTTManager {
         if let previous = continuationOf,
            !wasPTT,
            !(fromOpenSession && Self.isTrivialOpenSessionNoise(cmd, wakeWord: wakeWord)),
+           speakerReady || OwnerVoiceGate.continues(previous.text, speaker: .unknown),
            JarvisOrchestrator.shared.canMergeContinuation(taskID: previous.taskID) {
             invalidateFinalPass()
-            commitContinuation(of: previous, liveTail: cmd, appleTerms: sttCtx.appleTerms, screenEntities: sttCtx.screenEntities)
+            commitContinuation(of: previous, liveTail: cmd, voiceIDAudio: pcmSnapshot, appleTerms: sttCtx.appleTerms, screenEntities: sttCtx.screenEntities)
             if usedEarlybird { beginRecognitionSession() }
             return
         }
@@ -5010,8 +5036,9 @@ public final class WakeAndSTTManager {
                 if fromOpenSession && Self.isTrivialOpenSessionNoise(finalNote, wakeWord: wakeWord) {
                     return
                 }
-                guard await self.awaitSpeakerAcceptance(speakerVerifyTask, finalText: finalNote, wakeWord: wakeWord),
+                guard await self.awaitSpeakerAcceptance(speakerVerifyTask, finalText: finalNote, wakeWord: wakeWord, fromOpenSession: fromOpenSession),
                       !Task.isCancelled else {
+                    JarvisOrchestrator.shared.voiceHoldHeardNothingForBenson()
                     return
                 }
                 AppState.shared.appendLog("STT (steer · \(final.label) \(final.latencyMs)ms): \(finalNote)")
@@ -5040,15 +5067,11 @@ public final class WakeAndSTTManager {
             isCommittingCommand = true
             sessionGeneration += 1
             EarlybirdLocalSTT.shared.suppressUpdatesForCurrentGeneration()
-            if !isTentativeOpenNoise && !hasFiredPerceptionWarmup && !needsWakeProof {
+            if !fromOpenSession && !isTentativeOpenNoise && !hasFiredPerceptionWarmup && !needsWakeProof {
                 hasFiredPerceptionWarmup = true
                 onPerceptionWarmup?(cmd)
             }
-            let promoteOpenSessionThinking = fromOpenSession
-                && !shouldVerifySpeaker
-                && !isTentativeOpenNoise
-                && !Self.shouldDropOpenMicCommand(cmd, filterEnabled: AppState.shared.useLocalAddresseeFilter)
-            if !fromOpenSession || promoteOpenSessionThinking {
+            if !fromOpenSession {
                 AppState.shared.phase = .thinking
                 StatusPillController.shared.syncNow(appState: AppState.shared)
             }
@@ -5179,7 +5202,7 @@ public final class WakeAndSTTManager {
                     self.resetPhaseToSleepingIfIdle()
                     return
                 }
-                if !(await self.awaitSpeakerAcceptance(speakerVerifyTask, finalText: chosenText, wakeWord: wakeWord)) {
+                if !(await self.awaitSpeakerAcceptance(speakerVerifyTask, finalText: chosenText, wakeWord: wakeWord, fromOpenSession: fromOpenSession)) {
                     if self.activeCloudRefineID == refineID {
                         self.isCommittingCommand = false
                         self.resetPhaseToSleepingIfIdle()
@@ -5219,14 +5242,11 @@ public final class WakeAndSTTManager {
             // Overlap Turn-1 perception (AX + CDP + Screenshot) IN PARALLEL with the transcription!
             isCommittingCommand = true
             sessionGeneration += 1
-            if !hasFiredPerceptionWarmup {
+            if !fromOpenSession, !hasFiredPerceptionWarmup {
                 hasFiredPerceptionWarmup = true
                 onPerceptionWarmup?(cmd)
             }
-            let promoteOpenSessionThinking = fromOpenSession
-                && !shouldVerifySpeaker
-                && !Self.shouldDropOpenMicCommand(cmd, filterEnabled: AppState.shared.useLocalAddresseeFilter)
-            if !fromOpenSession || promoteOpenSessionThinking {
+            if !fromOpenSession {
                 AppState.shared.phase = .thinking
                 StatusPillController.shared.syncNow(appState: AppState.shared)
             }
@@ -5269,7 +5289,7 @@ public final class WakeAndSTTManager {
                 }
                 let finalCmd = final.text.isEmpty ? cmd : final.text
                 AppState.shared.appendLog("STT (\(final.label) \(final.latencyMs)ms): \(finalCmd)")
-                if !(await self.awaitSpeakerAcceptance(speakerVerifyTask, finalText: finalCmd, wakeWord: wakeWord)) {
+                if !(await self.awaitSpeakerAcceptance(speakerVerifyTask, finalText: finalCmd, wakeWord: wakeWord, fromOpenSession: fromOpenSession)) {
                     if self.activeCloudRefineID == refineID {
                         self.isCommittingCommand = false
                         self.resetPhaseToSleepingIfIdle()
@@ -5310,7 +5330,7 @@ public final class WakeAndSTTManager {
                         self.isCommittingCommand = false
                     }
                 }
-                guard await self.awaitSpeakerAcceptance(verifyTask, finalText: cmd, wakeWord: wakeWord) else {
+                guard await self.awaitSpeakerAcceptance(verifyTask, finalText: cmd, wakeWord: wakeWord, fromOpenSession: fromOpenSession) else {
                     if self.activeCloudRefineID == refineID {
                         self.isCommittingCommand = false
                         self.resetPhaseToSleepingIfIdle()
@@ -5324,7 +5344,9 @@ public final class WakeAndSTTManager {
                 adaptSpeakerIfEligible()
                 self.dispatchFinalText(cmd, openSession: fromOpenSession, pttMode: activePTTMode, screenEntities: sttCtx.screenEntities)
             }
-        } else {
+        } else if passesVoiceGate(
+            cmd, speaker: .unknown, fromOpenSession: fromOpenSession, isStop: Self.isExplicitStopIntent(cmd, wakeWord: wakeWord)
+        ) {
             invalidateFinalPass()
             AppState.shared.appendLog("STT (cmd): \(cmd)")
             lastCommittedWAVData = wavForDecision
@@ -5332,6 +5354,10 @@ public final class WakeAndSTTManager {
             notePendingCommit(windowStart: windowStart, viaWakeWord: wasWakeCaptured,
                               fromOpenSession: fromOpenSession, isPTT: wasPTT)
             self.dispatchFinalText(cmd, openSession: fromOpenSession, pttMode: activePTTMode, screenEntities: sttCtx.screenEntities)
+        } else {
+            invalidateFinalPass()
+            StageTimingRecorder.shared.discardActiveTurn()
+            resetPhaseToSleepingIfIdle()
         }
 
         if !usingModernAnalyzer && !usedEarlybird {
@@ -5360,7 +5386,7 @@ public final class WakeAndSTTManager {
     /// Hears the previous command and its continuation as one utterance (from the previous window's start to now),
     /// and restarts the command with the joined text if nothing irreversible ran meanwhile; otherwise the
     /// continuation goes to the running task as a steering note.
-    private func commitContinuation(of previous: CommittedCommand, liveTail: String, appleTerms: [String], screenEntities: [String]) {
+    private func commitContinuation(of previous: CommittedCommand, liveTail: String, voiceIDAudio: [Int16], appleTerms: [String], screenEntities: [String]) {
         let joinedWindow = requestBox.snapshotRecognitionAudio(from: previous.windowStart)
         let wakeWord = AppState.shared.wakeWord
         let languageCode = SpeechLanguagePlan.current.languageCode
@@ -5377,6 +5403,17 @@ public final class WakeAndSTTManager {
         steeringRefineTask?.cancel()
         steeringRefineTask = Task { @MainActor [weak self] in
             guard let self else { return }
+            var check: (accepted: Bool, score: Float?)?
+            if !voiceIDAudio.isEmpty {
+                check = await SpeakerVerifierController.shared.verify(
+                    pcm16k: voiceIDAudio, deviceID: SpeakerVerifierController.currentDefaultInputDeviceUID()
+                )
+            }
+            guard !Task.isCancelled else { return }
+            guard OwnerVoiceGate.continues(previous.text, speaker: .from(check)) else {
+                AppState.shared.appendLog("Ignored: someone else spoke right after your command")
+                return
+            }
             let local = await localTask?.value ?? .unavailable(windowSamples: joinedWindow.count, audio: joinedWindow)
             let final = await CommandTranscriber.finalize(
                 local: local,

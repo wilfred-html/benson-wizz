@@ -150,7 +150,9 @@ struct ConfirmCard: View {
             if !copy.detail.isEmpty { detail.padding(.top, 14) }
             buttons.padding(.top, 18)
             if canSay {
-                Text("Or just say “allow” or “deny”.")
+                Text(SpeakerVerifierController.shared.isReadyForVerification
+                    ? "Or just say “allow” or “deny”."
+                    : "Or say “\(AppState.shared.wakeWord.capitalized), allow” or “deny”.")
                     .font(.system(size: 12))
                     .foregroundStyle(.white.opacity(0.55))
                     .frame(maxWidth: .infinity)

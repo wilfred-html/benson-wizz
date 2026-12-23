@@ -362,9 +362,9 @@ struct VoiceSettingsPage: View {
             return "Listening (~2.8 s)… speak naturally in your normal voice."
         }
         if appState.isSpeakerEnrolled {
-            return "Enrolled. Only acts on your voice. Stores a ~1 KB fingerprint on this Mac, never audio."
+            return "Enrolled. Follow-ups need no name, and other voices are ignored. Stores a ~1 KB fingerprint on this Mac, never audio."
         }
-        return "Only acts on your voice. Stores a ~1 KB fingerprint on this Mac, never audio."
+        return "Lets you follow up without saying the name, and ignores other voices. Stores a ~1 KB fingerprint on this Mac, never audio."
     }
 
     private var enhancerStatusIsWarning: Bool {

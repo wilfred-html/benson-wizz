@@ -118,7 +118,7 @@ struct PrivacySettingsPage: View {
         Section {
             SettingsToggle(
                 title: "Confirm before risky actions",
-                detail: "Asks you to allow it (click or say \u{201C}allow\u{201D}) before deleting, sending or running commands.",
+                detail: "Asks you to allow it (click, or say \u{201C}Benson, allow\u{201D}) before deleting, sending or running commands.",
                 isOn: $appState.requireVoiceConfirmation,
                 entry: SettingsIndex.confirmRiskyActions
             )
